@@ -1,52 +1,46 @@
 import { updateProfile } from "@/lib/auth-ops"
-import { readProfileForSession, storageMode, updateStore } from "@/lib/db"
-import { fail, json, readBody } from "@/lib/http"
-import { sessionProfileId } from "@/lib/session"
+import { verifyPassword } from "@/lib/auth-crypto"
+import { limitRate } from "@/lib/auth-store"
+import { readGroupsForProfile, updateStore } from "@/lib/db"
+import { HttpError, json, readBody, route, text } from "@/lib/http"
+import { deleteAccount } from "@/lib/operations"
+import { clearSession, currentProfile, requireProfile } from "@/lib/session"
 import { publicProfile } from "@/lib/types"
 
-export async function GET() {
-  if (storageMode() === "unconfigured") {
-    return json({ error: "unconfigured" }, 503)
-  }
-  try {
-    const profileId = await sessionProfileId()
-    if (!profileId) return json({ profile: null })
-    const profile = await readProfileForSession(profileId)
-    if (!profile || !profile.passwordHash) return json({ profile: null })
-    return json({ profile: publicProfile(profile) })
-  } catch (error) {
-    return fail(error)
-  }
-}
+export const GET = route(async () => {
+  const profile = await currentProfile()
+  return json({ profile: profile ? publicProfile(profile) : null })
+})
 
-export async function PATCH(request: Request) {
-  if (storageMode() === "unconfigured") {
-    return json({ error: "unconfigured" }, 503)
+export const PATCH = route(async (request) => {
+  const { id } = await requireProfile()
+  const body = await readBody<{ name?: unknown; email?: unknown; phone?: unknown; upiId?: unknown }>(
+    request
+  )
+  const field = (value: unknown) => (value === undefined ? undefined : text(value))
+  const result = await updateStore({ profileIds: [id] }, (store) =>
+    updateProfile(store, {
+      profileId: id,
+      name: field(body.name),
+      email: field(body.email),
+      phone: field(body.phone),
+      upiId: field(body.upiId),
+    })
+  )
+  return json({ profile: publicProfile(result.profile) })
+})
+
+export const DELETE = route(async (request) => {
+  const profile = await requireProfile()
+  const body = await readBody<{ password?: unknown }>(request)
+  await limitRate(`password:${profile.id}`, 10, 15)
+  if (!verifyPassword(text(body.password), profile.passwordHash)) {
+    throw new HttpError(400, "That password is not right.")
   }
-  try {
-    const sessionId = await sessionProfileId()
-    if (!sessionId) {
-      return json({ error: "Sign in again." }, 401)
-    }
-    const body = await readBody<{
-      name?: string
-      email?: string | null
-      phone?: string | null
-      upiId?: string | null
-    }>(request)
-    const result = await updateStore(
-      (store) =>
-        updateProfile(store, {
-          profileId: sessionId,
-          name: body.name,
-          email: body.email,
-          phone: body.phone,
-          upiId: body.upiId,
-        }),
-      { scope: { kind: "createTrip" } }
-    )
-    return json({ profile: publicProfile(result.profile) })
-  } catch (error) {
-    return fail(error)
-  }
-}
+  const trips = await readGroupsForProfile(profile.id)
+  await updateStore({ tripIds: trips.map((item) => item.id), profileIds: [profile.id] }, (store) =>
+    deleteAccount(store, profile.id)
+  )
+  await clearSession()
+  return json({ ok: true })
+})

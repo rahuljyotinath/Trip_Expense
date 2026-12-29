@@ -52,7 +52,7 @@ import {
 } from "@/lib/ledger-display"
 import { todayIsoDate } from "@/lib/ids"
 import { formatMoney } from "@/lib/money"
-import { suggestedMember } from "@/lib/operations"
+import { canSetCover } from "@/lib/operations"
 import { isTripAdmin } from "@/lib/trip-invites"
 import { settlementBalances, simplifyDebts } from "@/lib/settle"
 import { buildUpiPayUrl, upiIdForMemberProfile } from "@/lib/upi"
@@ -128,7 +128,7 @@ export function TripDesk({
   onGroup,
   onError,
   onBusy,
-  onClaim,
+  onLeft,
   fromCache = false,
   linkedProfiles = [],
 }: {
@@ -146,14 +146,14 @@ export function TripDesk({
   onGroup: (group: Group) => void
   onError: (message: string | null) => void
   onBusy: (value: boolean) => void
-  onClaim?: (memberId: string) => void
+  /** After the viewer takes themselves off the trip. */
+  onLeft: () => void
   fromCache?: boolean
   linkedProfiles?: LinkedTripProfile[]
 }) {
   const seat = profile ? mySeat(group, profile.id) : null
   const isAdmin = profile ? isTripAdmin(group, profile.id) : false
   const canWrite = Boolean(profile && seat)
-  const claimSuggestion = profile && !seat ? suggestedMember(group, profile.name) : null
   const balances = useMemo(() => settlementBalances(group), [group])
   const transfers = useMemo(() => simplifyDebts(group), [group])
   const personalLedgerExpenses = useMemo(
@@ -170,6 +170,8 @@ export function TripDesk({
   const [draftExpenseDate, setDraftExpenseDate] = useState<string | null>(null)
   const [deleteExpenseTarget, setDeleteExpenseTarget] = useState<Expense | null>(null)
   const [editingPayment, setEditingPayment] = useState<Payment | null>(null)
+  const [leaving, setLeaving] = useState(false)
+  const [upiCopied, setUpiCopied] = useState<string | null>(null)
   const [dragRowId, setDragRowId] = useState<string | null>(null)
   const [collapsedDays, setCollapsedDays] = useState<Set<string>>(() => new Set())
   const searchParams = useSearchParams()
@@ -294,23 +296,35 @@ export function TripDesk({
                       {formatMoney(transfer.amount, group.currency)}
                     </p>
                     <div className="flex flex-wrap items-center gap-2">
-                      {creditorUpi ? (
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={busy}
-                          onClick={() => {
-                            const url = buildUpiPayUrl({
-                              payeeAddress: creditorUpi,
-                              payeeName: memberName(group, transfer.toMemberId),
-                              amount: transfer.amount,
-                              note: `Tripzy ${group.name}`.slice(0, 80),
-                            })
-                            window.location.href = url
-                          }}
-                        >
-                          Pay UPI
-                        </Button>
+                      {creditorUpi && viewerOwes ? (
+                        <>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              window.location.href = buildUpiPayUrl({
+                                payeeAddress: creditorUpi,
+                                payeeName: memberName(group, transfer.toMemberId),
+                                amount: transfer.amount,
+                                note: `Tripzy ${group.name}`.slice(0, 80),
+                              })
+                            }}
+                          >
+                            Pay UPI
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => {
+                              void navigator.clipboard
+                                .writeText(creditorUpi)
+                                .then(() => setUpiCopied(creditorUpi))
+                                .catch(() => onError(`Copy this UPI ID: ${creditorUpi}`))
+                            }}
+                          >
+                            {upiCopied === creditorUpi ? "Copied" : "Copy UPI ID"}
+                          </Button>
+                        </>
                       ) : null}
                       {canWrite && profile ? (
                         <Button
@@ -340,6 +354,12 @@ export function TripDesk({
                       ) : null}
                     </div>
                   </div>
+                  {creditorUpi && viewerOwes ? (
+                    <p className="text-xs text-muted-foreground sm:max-w-48">
+                      If your UPI app refuses the link, pay {creditorUpi} yourself. Then tap Mark
+                      paid.
+                    </p>
+                  ) : null}
                   {group.currency === "INR" && !creditorUpi && viewerOwes ? (
                     <p className="text-xs text-muted-foreground sm:col-span-2">
                       Ask {memberName(group, transfer.toMemberId)} to add a UPI ID in profile for
@@ -849,6 +869,13 @@ export function TripDesk({
                 {profile && member.profileId === profile.id ? " · you" : ""}
               </>
             )
+            const mayCover = (coverId: string | null) =>
+              Boolean(profile && canSetCover(group, profile.id, member.id, coverId))
+            const coverOptions = group.members.filter(
+              (item) =>
+                item.id !== member.id &&
+                (item.id === member.coveredByMemberId || mayCover(item.id))
+            )
             return (
               <div
                 key={member.id}
@@ -888,7 +915,7 @@ export function TripDesk({
                     </p>
                   ) : null}
                 </div>
-                {canWrite && profile ? (
+                {canWrite && profile && coverOptions.length > 0 ? (
                 <label className="flex shrink-0 flex-col gap-1 text-xs">
                   <span className="text-muted-foreground">Settles cash</span>
                   <select
@@ -914,45 +941,28 @@ export function TripDesk({
                       })
                     }}
                   >
-                    <option value={member.id}>Themselves</option>
-                    {group.members
-                      .filter((item) => item.id !== member.id)
-                      .map((item) => (
-                        <option key={item.id} value={item.id}>
-                          {item.name}
-                        </option>
-                      ))}
+                    <option
+                      value={member.id}
+                      disabled={Boolean(member.coveredByMemberId) && !mayCover(null)}
+                    >
+                      Themselves
+                    </option>
+                    {coverOptions.map((item) => (
+                      <option key={item.id} value={item.id}>
+                        {item.name}
+                      </option>
+                    ))}
                   </select>
                 </label>
                 ) : null}
               </div>
             )
           })}
-          {profile && !seat && onClaim ? (
-            <div className="space-y-2 rounded-lg border border-dashed p-3">
-              <p className="text-sm font-medium">Claim your seat</p>
-              <p className="text-xs text-muted-foreground">
-                Pick the nickname that is you on this trip.
-              </p>
-              <div className="flex flex-wrap gap-2">
-                {group.members.map((member) => {
-                  if (member.profileId) return null
-                  const suggested = claimSuggestion?.id === member.id
-                  return (
-                    <Button
-                      key={member.id}
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      disabled={busy}
-                      onClick={() => onClaim(member.id)}
-                    >
-                      {member.name}
-                      {suggested ? " · looks like you" : ""}
-                    </Button>
-                  )
-                })}
-              </div>
+          {profile && seat && group.createdByProfileId !== profile.id ? (
+            <div className="pt-2">
+              <Button variant="outline" size="sm" disabled={busy} onClick={() => setLeaving(true)}>
+                Leave trip
+              </Button>
             </div>
           ) : null}
           </div>
@@ -970,8 +980,8 @@ export function TripDesk({
           <DialogHeader>
             <DialogTitle>Import trip CSV?</DialogTitle>
             <DialogDescription>
-              This replaces everyone on the roster, every spend, and every paid-back
-              entry on this trip. Join code stays the same.
+              This replaces the names, spends, and paid-back entries on this trip with the ones
+              in the file. People keep their seat when their name is in the file.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -1051,6 +1061,46 @@ export function TripDesk({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      <Dialog open={leaving} onOpenChange={setLeaving}>
+        <DialogContent className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Leave {group.name}?</DialogTitle>
+            <DialogDescription>
+              You will not see this trip any more. Your name and spends stay so the others can
+              still settle.
+              {seat && Math.abs(balances[seat.id] ?? 0) > 0.005
+                ? ` You are not settled yet: ${formatMoney(Math.abs(balances[seat.id] ?? 0), group.currency)} is still open.`
+                : ""}
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setLeaving(false)}>
+              Stay
+            </Button>
+            <Button
+              variant="destructive"
+              disabled={busy || !profile}
+              onClick={() => {
+                if (!profile) return
+                applyGroupPatchOptimistic({
+                  group,
+                  profile,
+                  body: { action: "leave-trip" },
+                  onGroup,
+                  onError: (message) => {
+                    onError(message)
+                    if (message) setLeaving(false)
+                  },
+                  onBusy,
+                  onDone: onLeft,
+                })
+              }}
+            >
+              Leave trip
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       {profile ? (
         <>
           <ExpenseDialog
@@ -1073,8 +1123,6 @@ export function TripDesk({
               setDraftExpenseDate(null)
             }}
             onGroup={onGroup}
-            onRefresh={onRefresh}
-            onError={onError}
             onBusy={onBusy}
           />
           <PaymentDialog
@@ -1087,13 +1135,11 @@ export function TripDesk({
               onPaymentOpen(open)
               if (!open) setEditingPayment(null)
             }}
-            onSaved={(next) => {
-              onGroup(next)
+            onSaved={() => {
               onPaymentOpen(false)
               setEditingPayment(null)
             }}
-            onRefresh={onRefresh}
-            onError={onError}
+            onGroup={onGroup}
             onBusy={onBusy}
           />
         </>

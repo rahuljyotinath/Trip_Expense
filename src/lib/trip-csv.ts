@@ -1,5 +1,5 @@
 import { uid } from "@/lib/ids"
-import { normalizeGroup, type Expense, type Group, type Member, type Payment } from "@/lib/types"
+import { normalizeGroup, normalizeSplit, type Expense, type Group, type Member, type Payment } from "@/lib/types"
 
 export const TRIP_CSV_FORMAT = "waybill-trip-csv"
 export const TRIP_CSV_VERSION = "2"
@@ -174,7 +174,7 @@ export function exportTripCsv(raw: Group): string {
       : ""
     lines.push(rowLine([member.name, cover]))
   }
-  lines.push("", "[expenses]", rowLine(["date", "amount", "reason", "paid_by", "participants", "split", "voided"]))
+  lines.push("", "[expenses]", rowLine(["date", "amount", "reason", "paid_by", "participants", "split", "shares", "voided"]))
   for (const expense of group.expenses) {
     const participants = expense.participantIds
       .map((id) => memberNameById(group, id))
@@ -187,6 +187,11 @@ export function exportTripCsv(raw: Group): string {
         memberNameById(group, expense.paidByMemberId),
         participants,
         expense.split,
+        expense.split === "equal"
+          ? ""
+          : expense.participantIds
+              .map((id) => `${memberNameById(group, id)}: ${expense.shares[id] ?? 0}`)
+              .join("; "),
         voidedLabel(expense.voidedAt),
       ])
     )
@@ -269,14 +274,29 @@ function parseTripCsvV2(text: string): ParsedTripCsv {
     return names.map((n) => resolveMemberName(n, "Participant"))
   }
 
+  /** "Asha: 70; Bala: 30". The last colon splits, so a name may contain one. */
+  function parseShareNames(raw: string) {
+    const shares: Record<string, number> = {}
+    for (const part of raw.split(";").filter((item) => item.trim())) {
+      const at = part.lastIndexOf(":")
+      const value = Number(part.slice(at + 1))
+      if (at < 1 || !Number.isFinite(value)) throw new Error(`Could not read the share "${part.trim()}".`)
+      shares[resolveMemberName(part.slice(0, at), "Share")] = value
+    }
+    return shares
+  }
+
   const expenses: Expense[] = []
   for (const row of tableToObjects(sections.get("expenses") ?? [])) {
     const amount = Number(row.amount)
     if (!Number.isFinite(amount) || amount <= 0) {
       throw new Error("Expense has invalid amount.")
     }
-    const split: Expense["split"] = row.split === "percent" ? "percent" : "equal"
+    const split = normalizeSplit(row.split)
     const participantIds = parseParticipantNames(row.participants ?? "")
+    if (split !== "equal" && !row.shares) {
+      throw new Error(`"${row.reason ?? "A spend"}" is split by ${split}, but the file has no shares for it.`)
+    }
     expenses.push({
       id: uid("e"),
       date: row.date ?? "",
@@ -285,7 +305,7 @@ function parseTripCsvV2(text: string): ParsedTripCsv {
       paidByMemberId: resolveMemberName(row.paid_by ?? "", "Payer"),
       participantIds,
       split,
-      shares: {},
+      shares: split === "equal" ? {} : parseShareNames(row.shares ?? ""),
       createdByProfileId: "",
       createdAt: new Date(0).toISOString(),
       voidedAt: parseVoided(row.voided),
@@ -509,7 +529,7 @@ export function parseTripCsv(text: string): ParsedTripCsv {
   const normalized = text.replace(/^\uFEFF/, "")
   if (isV2Csv(normalized)) return parseTripCsvV2(normalized)
   if (isV1Csv(normalized)) return parseTripCsvV1(normalized)
-  throw new Error("Unrecognized trip CSV. Use a Waybill export or v2 section format.")
+  throw new Error("Unrecognized trip CSV. Use a Tripzy export or v2 section format.")
 }
 
 export function tripCsvFilename(group: Group) {

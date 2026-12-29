@@ -73,7 +73,7 @@ test("previewGroupPatch add-expense keeps client expenseId", () => {
     group,
     {
       action: "add-expense",
-      expenseId: "e_offline_1",
+      expenseId: "e_00000000000000f1",
       date: "2026-03-02",
       amount: 50,
       reason: "Snack",
@@ -85,7 +85,7 @@ test("previewGroupPatch add-expense keeps client expenseId", () => {
     },
     pub
   )
-  assert.equal(next.expenses.some((item) => item.id === "e_offline_1"), true)
+  assert.equal(next.expenses.some((item) => item.id === "e_00000000000000f1"), true)
 })
 
 test("previewGroupPatch update-expense uses actor when profileId is blank", () => {

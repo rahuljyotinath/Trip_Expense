@@ -35,7 +35,8 @@ export function buildUpiPayUrl(input: UpiPayParams) {
     cu: "INR",
     tn: input.note.slice(0, 80),
   })
-  return `upi://pay?${params.toString()}`
+  // Payment apps read "+" literally, so spaces have to be %20.
+  return `upi://pay?${params.toString().replace(/\+/g, "%20")}`
 }
 
 export function upiIdForMemberProfile(

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. The `LEDGER_BACKEND` switch, the blob backend and version conflicts were replaced by [ADR 0005](0005-row-locks-and-verified-identity.md).
 
 ## Context
 
@@ -14,7 +14,7 @@ ADR 0002 stored invites and join requests inside a single `ledger_store.data` JS
 - Per-trip **`trips.version`** for PATCH conflicts on a single trip.
 - Keep [`operations.ts`](../src/lib/operations.ts) mutating an in-memory [`Store`](../src/lib/types.ts); [`ledger-repository.ts`](../src/lib/ledger-repository.ts) loads scoped slices and persists diffs.
 - **`LEDGER_BACKEND`**: `relational` (default when `trips` table exists) or `blob` to use legacy `ledger_store` only.
-- Backfill via [`scripts/migrate-blob-to-relational.ts`](../../scripts/migrate-blob-to-relational.ts) after applying [`002_relational_ledger.sql`](../../supabase/migrations/002_relational_ledger.sql).
+- Backfill from the old JSON row after applying [`002_relational_ledger.sql`](../../supabase/migrations/002_relational_ledger.sql).
 
 ## Consequences
 

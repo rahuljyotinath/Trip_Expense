@@ -1,122 +1,134 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { ApiError, NetworkError } from "./api-error"
 import {
   createOutbox,
-  isNetworkError,
-  isRetryableSyncError,
   memoryStorage,
+  syncFailure,
   withClientPatchIds,
   type OutboxOp,
 } from "./offline-outbox"
 
-function op(partial: Partial<OutboxOp> & Pick<OutboxOp, "opId">): OutboxOp {
+function op(opId: string, partial: Partial<OutboxOp> = {}): OutboxOp {
   return {
+    opId,
     groupId: "g1",
-    body: { action: "add-expense", clientOpId: partial.opId },
+    actorId: "p1",
+    body: { action: "add-expense" },
     createdAt: "2026-01-02T12:00:00.000Z",
     ...partial,
   }
 }
 
-test("enqueue is FIFO and skips duplicate opId", () => {
+function boxWith(...ops: OutboxOp[]) {
   const box = createOutbox(memoryStorage())
-  box.enqueue(op({ opId: "op_a" }))
-  box.enqueue(op({ opId: "op_b", createdAt: "2026-01-02T12:01:00.000Z" }))
-  box.enqueue(op({ opId: "op_a" }))
-  assert.equal(box.list().map((item) => item.opId).join(","), "op_a,op_b")
-  assert.equal(box.pendingCount("g1"), 2)
-  assert.equal(box.pendingCount("other"), 0)
-})
+  ops.forEach((item) => box.enqueue(item))
+  return box
+}
 
-test("drain sends FIFO then stops on retryable failure", async () => {
-  const box = createOutbox(memoryStorage())
-  box.enqueue(op({ opId: "op_a" }))
-  box.enqueue(op({ opId: "op_b" }))
+const ids = (ops: OutboxOp[]) => ops.map((item) => item.opId)
+const online = { actorId: "p1", isOnline: () => true }
+
+test("changes are sent in order, once each", async () => {
+  const box = boxWith(op("a"), op("b"), op("a"))
   const sent: string[] = []
-  const first = await box.drain({
-    isOnline: () => true,
-    isRetryable: isRetryableSyncError,
-    send: async (item) => {
-      sent.push(item.opId)
-      if (item.opId === "op_b") throw new Error("Request timed out. Check your connection.")
-    },
-  })
-  assert.deepEqual(sent, ["op_a", "op_b"])
-  assert.equal(first.sent, 1)
-  assert.equal(first.paused, true)
-  assert.equal(box.list().map((item) => item.opId).join(","), "op_b")
-
-  sent.length = 0
-  const second = await box.drain({
-    isOnline: () => true,
-    isRetryable: isRetryableSyncError,
-    send: async (item) => {
-      sent.push(item.opId)
-    },
-  })
-  assert.deepEqual(sent, ["op_b"])
-  assert.equal(second.sent, 1)
-  assert.equal(second.paused, false)
-  assert.equal(box.pendingCount(), 0)
+  const result = await box.drain({ ...online, send: async (item) => sent.push(item.opId) })
+  assert.deepEqual(sent, ["a", "b"])
+  assert.deepEqual(result, { sent: 2, remaining: 0, refused: [], paused: null })
 })
 
-test("drain does not send while offline", async () => {
-  const box = createOutbox(memoryStorage())
-  box.enqueue(op({ opId: "op_a" }))
+test("nothing is sent while offline", async () => {
+  const box = boxWith(op("a"))
   const result = await box.drain({
+    actorId: "p1",
     isOnline: () => false,
-    send: async () => {
-      throw new Error("should not send")
-    },
+    send: async () => assert.fail("should not send"),
   })
-  assert.equal(result.sent, 0)
-  assert.equal(result.paused, true)
-  assert.equal(box.pendingCount(), 1)
+  assert.equal(result.paused, "offline")
+  assert.deepEqual(ids(box.list()), ["a"])
 })
 
-test("drain drops non-retryable errors so the queue is not stuck", async () => {
-  const box = createOutbox(memoryStorage())
-  box.enqueue(op({ opId: "op_bad" }))
-  box.enqueue(op({ opId: "op_ok" }))
-  const sent: string[] = []
+test("an expired session, an outage and a clash all keep the change", async () => {
+  for (const [error, paused] of [
+    [new ApiError("Sign in again.", 401), "signed-out"],
+    [new ApiError("Down", 503), "server"],
+    [new ApiError("Oops", 500), "server"],
+    [new ApiError("Clash", 409), "server"],
+    [new NetworkError(), "offline"],
+  ] as const) {
+    const box = boxWith(op("a"), op("b"))
+    const result = await box.drain({
+      ...online,
+      send: async () => {
+        throw error
+      },
+    })
+    assert.equal(result.paused, paused)
+    assert.deepEqual(ids(box.list()), ["a", "b"])
+    assert.equal(box.refused().length, 0)
+  }
+})
+
+test("a refused change is set aside with its reason, and the rest still go", async () => {
+  const box = boxWith(op("bad"), op("ok"))
   const result = await box.drain({
-    isOnline: () => true,
-    isRetryable: isRetryableSyncError,
+    ...online,
     send: async (item) => {
-      sent.push(item.opId)
-      if (item.opId === "op_bad") throw new Error("Amount must be more than zero.")
+      if (item.opId === "bad") throw new ApiError("That person is not on this trip.", 400)
     },
   })
-  assert.deepEqual(sent, ["op_bad", "op_ok"])
   assert.equal(result.sent, 1)
-  assert.equal(result.dropped, 1)
-  assert.equal(box.pendingCount(), 0)
+  assert.equal(box.list().length, 0)
+  assert.equal(box.refusedFor("p1", "g1")[0]?.reason, "That person is not on this trip.")
+
+  box.retry("bad")
+  assert.deepEqual(ids(box.list()), ["bad"])
+  assert.equal(box.refused().length, 0)
 })
 
-test("withClientPatchIds mints expenseId paymentId and clientOpId once", () => {
+test("a server error that never clears stops blocking the queue", async () => {
+  const box = boxWith(op("a"))
+  const send = async () => {
+    throw new ApiError("Oops", 500)
+  }
+  for (let i = 0; i < 8; i += 1) await box.drain({ ...online, send })
+  assert.equal(box.list().length, 0)
+  assert.deepEqual(ids(box.refused()), ["a"])
+})
+
+test("a change queued while another is being sent is not lost", async () => {
+  const box = boxWith(op("a"))
+  const sent: string[] = []
+  await box.drain({
+    ...online,
+    send: async (item) => {
+      if (item.opId === "a") box.enqueue(op("late"))
+      sent.push(item.opId)
+    },
+  })
+  assert.deepEqual(sent, ["a", "late"])
+})
+
+test("one person's changes are never sent as someone else", async () => {
+  const box = boxWith(op("mine"), op("theirs", { actorId: "p2" }))
+  const sent: string[] = []
+  await box.drain({ ...online, send: async (item) => sent.push(item.opId) })
+  assert.deepEqual(sent, ["mine"])
+  assert.deepEqual(ids(box.pendingFor("p2")), ["theirs"])
+})
+
+test("new rows get their id once", () => {
   let n = 0
   const mint = (prefix: string) => `${prefix}_${n++}`
   const first = withClientPatchIds({ action: "add-expense" }, mint)
   assert.equal(first.expenseId, "e_0")
-  assert.equal(first.clientOpId, "op_1")
-  const again = withClientPatchIds(first, mint)
-  assert.equal(again.expenseId, "e_0")
-  assert.equal(again.clientOpId, "op_1")
-  const pay = withClientPatchIds({ action: "add-payment" }, mint)
-  assert.equal(pay.paymentId, "pay_2")
+  assert.equal(withClientPatchIds(first, mint).expenseId, "e_0")
+  assert.equal(withClientPatchIds({ action: "add-payment" }, mint).paymentId, "pay_1")
 })
 
-test("isNetworkError vs retryable auth errors", () => {
-  assert.equal(isNetworkError(new Error("Request timed out. Check your connection.")), true)
-  assert.equal(isNetworkError(new Error("Sign in again.")), false)
-  assert.equal(isRetryableSyncError(new Error("Sign in again.")), false)
-  assert.equal(
-    isRetryableSyncError(
-      new Error("Sign in again — your account is not on the ledger.")
-    ),
-    false
-  )
-  assert.equal(isRetryableSyncError(new Error("Profile not found.")), false)
-  assert.equal(isRetryableSyncError(new Error("unconfigured")), true)
-  assert.equal(isRetryableSyncError(new Error("Expense not found.")), false)
+test("only a clear no from the server counts as refused", () => {
+  assert.equal(syncFailure(new ApiError("No", 400)), "refuse")
+  assert.equal(syncFailure(new ApiError("Gone", 404)), "refuse")
+  assert.equal(syncFailure(new ApiError("Slow down", 429)), "wait")
+  assert.equal(syncFailure(new TypeError("Failed to fetch")), "wait")
 })

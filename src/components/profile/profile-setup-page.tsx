@@ -4,6 +4,11 @@ import { useRouter, useSearchParams } from "next/navigation"
 import { useEffect, useState } from "react"
 import { AlertCircle, ArrowRight } from "lucide-react"
 import { AuthChrome } from "@/components/profile/auth-chrome"
+import {
+  ChangePasswordCard,
+  DeleteAccountCard,
+  EmailStatus,
+} from "@/components/profile/account-cards"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
@@ -11,9 +16,11 @@ import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import {
   fetchSessionProfile,
-  syncProfileToLocalStore,
+  logoutUser,
+  sendEmailVerification,
   updateProfileUser,
 } from "@/lib/client-api"
+import { errorText } from "@/lib/api-error"
 import { safeReturnPath } from "@/lib/navigation"
 import type { PublicProfile } from "@/lib/types"
 
@@ -34,7 +41,7 @@ export function ProfileSetupPage() {
   useEffect(() => {
     let cancelled = false
     ;(async () => {
-      const session = await fetchSessionProfile()
+      const session = await fetchSessionProfile().catch(() => null)
       if (cancelled) return
       if (!session?.id) {
         const login = returnPath
@@ -57,10 +64,8 @@ export function ProfileSetupPage() {
     }
   }, [join, returnPath, router])
 
-  const canSubmit =
-    name.trim().length > 0 &&
-    email.trim().includes("@") &&
-    phone.trim().replace(/\D/g, "").length >= 10
+  const canSubmit = name.trim().length > 0 && email.trim().includes("@")
+  const settled = Boolean(profile?.email)
 
   async function onSubmit() {
     if (!profile) return
@@ -73,7 +78,10 @@ export function ProfileSetupPage() {
         phone: phone.trim() || null,
         upiId: upiId.trim() || null,
       })
-      syncProfileToLocalStore(updated)
+      if (updated.email && !updated.emailVerified && updated.email !== profile.email) {
+        // They can send it again from here, so a mail problem does not block saving.
+        await sendEmailVerification().catch(() => {})
+      }
       const target = returnPath
         ? safeReturnPath(returnPath)
         : join
@@ -108,7 +116,8 @@ export function ProfileSetupPage() {
         <CardHeader>
           <CardTitle className="font-heading text-3xl">Your profile</CardTitle>
           <CardDescription>
-            Required to join trips. We may use email and phone for product updates.
+            Your name is what trip mates see. Your email is how you get back in if you forget your
+            password.
             {profile ? (
               <>
                 {" "}
@@ -138,9 +147,12 @@ export function ProfileSetupPage() {
               placeholder="you@example.com"
               onChange={(event) => setEmail(event.target.value)}
             />
+            {profile && email.trim().toLowerCase() === profile.email ? (
+              <EmailStatus profile={profile} />
+            ) : null}
           </div>
           <div className="space-y-2">
-            <Label htmlFor="profile-phone">Phone</Label>
+            <Label htmlFor="profile-phone">Phone (optional)</Label>
             <Input
               id="profile-phone"
               type="tel"
@@ -168,6 +180,25 @@ export function ProfileSetupPage() {
           </Button>
         </CardContent>
       </Card>
+      {settled ? (
+        <>
+          <ChangePasswordCard />
+          <DeleteAccountCard onDeleted={() => router.replace("/login")} />
+          <Button
+            variant="outline"
+            className="mt-6"
+            onClick={async () => {
+              try {
+                if (await logoutUser()) router.replace("/login")
+              } catch (err) {
+                setError(errorText(err))
+              }
+            }}
+          >
+            Sign out
+          </Button>
+        </>
+      ) : null}
     </AuthChrome>
   )
 }

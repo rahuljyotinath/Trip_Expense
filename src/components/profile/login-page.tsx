@@ -10,8 +10,8 @@ import { Button } from "@/components/ui/button"
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import { profileNeedsSetup } from "@/lib/auth-ops"
 import { loadHealth, logInUser, type Health } from "@/lib/client-api"
+import { profileNeedsSetup } from "@/lib/profile-setup"
 import { safeReturnPath } from "@/lib/navigation"
 
 function returnTarget(searchParams: URLSearchParams) {
@@ -53,11 +53,11 @@ export function LoginPage() {
       : health?.mode === "unconfigured"
         ? health.warning ?? "This deploy has no database configured."
         : health && !health.connected
-          ? health.error ?? "Cannot reach the trip ledger."
+          ? health.warning ?? "Cannot reach the trip ledger."
           : null
 
   const canSubmit =
-    username.trim().length > 0 && password.length >= 5 && !storageBlocked
+    username.trim().length > 0 && password.length > 0 && !storageBlocked
 
   async function onSubmit() {
     setBusy(true)
@@ -111,7 +111,7 @@ export function LoginPage() {
           <CardDescription>
             {joiningTrip
               ? "Sign in to join the trip — then claim your nickname on the roster."
-              : "Username and password — no email required."}
+              : "Use your username and password."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -142,6 +142,11 @@ export function LoginPage() {
           <Button disabled={busy || !canSubmit} onClick={() => void onSubmit()} size="lg">
             Sign in <ArrowRight />
           </Button>
+          <p className="text-sm text-muted-foreground">
+            <Link href="/forgot-password" className="text-foreground underline underline-offset-4">
+              Forgot your password?
+            </Link>
+          </p>
           <p className="text-sm text-muted-foreground">
             New here?{" "}
             <Link href={signupHref} className="text-foreground underline underline-offset-4">

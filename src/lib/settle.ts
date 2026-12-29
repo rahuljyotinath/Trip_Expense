@@ -1,5 +1,5 @@
 import { fromPaise, toPaise } from "@/lib/money"
-import { allocatePercent } from "@/lib/shares"
+import { allocateByWeight } from "@/lib/shares"
 import { normalizeGroup, type Expense, type Group, type Transfer } from "@/lib/types"
 
 function equalShareCutsPaise(total: number, people: string[]) {
@@ -24,8 +24,8 @@ export function expenseShareCutsPaise(expense: Expense, memberIds: Iterable<stri
   const people = expense.participantIds.filter((id) => valid.has(id))
   if (people.length === 0) return null
   const total = toPaise(expense.amount)
-  if (expense.split === "percent") {
-    return allocatePercent(total, people, expense.shares)
+  if (expense.split !== "equal") {
+    return allocateByWeight(total, people, expense.shares)
   }
   return equalShareCutsPaise(total, people)
 }

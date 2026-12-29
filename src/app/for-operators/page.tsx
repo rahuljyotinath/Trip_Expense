@@ -58,17 +58,12 @@ export default function ForOperatorsPage() {
         ))}
       </ul>
       <p className="mt-6 text-sm text-muted-foreground">
-        Self-serve today: trip CSV import/export, invite link + join code. Paid tiers add org
-        dashboard, custom invite domain, and aggregate analytics. Strategy:{" "}
+        Self-serve today: trip CSV import/export, invite link + join code. An org dashboard,
+        custom invite domain, and aggregate analytics are planned. Read{" "}
         <Link href="/vs-splitwise" className="underline underline-offset-4">
           why groups pick Tripzy
         </Link>
         .
-      </p>
-      <p className="mt-4 text-sm">
-        Design partners: see{" "}
-        <code className="rounded bg-muted px-1.5 py-0.5 text-xs">docs/gtm/design-partner-metrics.md</code>{" "}
-        in the repo. Sales contact: fill before outbound (one-pager).
       </p>
       <Button
         nativeButton={false}

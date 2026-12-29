@@ -15,7 +15,7 @@ export default function PrivacyPage() {
         </Link>
       </header>
       <h1 className="font-heading text-3xl">Privacy policy</h1>
-      <p className="mt-2 text-sm text-muted-foreground">Last updated: October 2026</p>
+      <p className="mt-2 text-sm text-muted-foreground">Last updated: December 2026</p>
       <div className="prose prose-sm mt-8 max-w-none space-y-4 text-foreground dark:prose-invert">
         <p>
           Tripzy (&quot;we&quot;) helps groups track shared trip expenses. This policy describes what
@@ -24,8 +24,8 @@ export default function PrivacyPage() {
         <h2 className="font-heading text-xl">Information we collect</h2>
         <ul className="list-disc space-y-1 pl-5">
           <li>
-            <strong>Account:</strong> username, password (stored hashed), display name, optional
-            email and phone for profile and trip invites.
+            <strong>Account:</strong> username, password (stored hashed), display name, email
+            (for password resets and trip invites), and optional phone and UPI ID.
           </li>
           <li>
             <strong>Trip data:</strong> trip names, join codes, roster nicknames, expenses,
@@ -45,13 +45,15 @@ export default function PrivacyPage() {
         <h2 className="font-heading text-xl">Sharing</h2>
         <p>
           We do not sell your data. Trip details are visible to people on that trip&apos;s roster
-          (and admins where applicable). We use infrastructure providers (hosting and database) to
-          run the app.
+          (and admins where applicable). Your UPI ID is shown to
+          trip mates so they can pay you. We use infrastructure providers (hosting, database and
+          email) to run the app.
         </p>
         <h2 className="font-heading text-xl">Your choices</h2>
         <p>
-          You can sign out at any time. Contact the trip admin to leave a trip roster. For account
-          deletion or export requests, contact the operator of your Tripzy deployment.
+          You can leave a trip from its People tab, and trip admins can export a trip as CSV. You can
+          delete your account from your profile page. That removes your name, email, phone and UPI ID.
+          Trips other people have joined stay for them, with the nickname you had on the trip.
         </p>
         <h2 className="font-heading text-xl">Security</h2>
         <p>

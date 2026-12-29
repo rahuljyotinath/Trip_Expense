@@ -6,10 +6,18 @@ export type Profile = {
   email: string | null
   phone: string | null
   upiId: string | null
+  /** Set once the person has opened a link sent to `email`. Cleared when the email changes. */
+  emailVerifiedAt?: string | null
+  /** Raised to sign out every device. Session tokens carry the value they were issued with. */
+  sessionEpoch?: number
   createdAt: string
 }
 
-export type PublicProfile = Omit<Profile, "passwordHash">
+/** What someone may see of their own account. */
+export type PublicProfile = Omit<
+  Profile,
+  "passwordHash" | "emailVerifiedAt" | "sessionEpoch"
+> & { emailVerified?: boolean }
 
 /** Public card for someone else — no email or phone. */
 export type PublicProfileView = Pick<
@@ -29,7 +37,12 @@ export type Member = {
   coveredByMemberId: string | null
 }
 
-export type SplitMode = "equal" | "percent"
+/** `exact` keeps each person's amount in `shares`; `percent` keeps their percentage. */
+export type SplitMode = "equal" | "percent" | "exact"
+
+export function normalizeSplit(raw: unknown): SplitMode {
+  return raw === "percent" || raw === "exact" ? raw : "equal"
+}
 
 export type Expense = {
   id: string
@@ -65,6 +78,8 @@ export type TripInvite = {
   groupId: string
   invitedEmail: string | null
   invitedPhone: string | null
+  /** Set when the invite names one account. Only that account can use it. */
+  invitedProfileId?: string | null
   status: TripInviteStatus
   createdByProfileId: string
   createdAt: string
@@ -137,7 +152,7 @@ export function emptyStore(): Store {
 export function normalizeExpense(expense: Expense): Expense {
   return {
     ...expense,
-    split: expense.split === "percent" ? "percent" : "equal",
+    split: normalizeSplit(expense.split),
     shares: expense.shares ?? {},
     voidedAt: expense.voidedAt ?? null,
     voidedByProfileId: expense.voidedByProfileId ?? null,
@@ -160,6 +175,8 @@ export function normalizeProfile(profile: Profile): Profile {
     email: profile.email ?? null,
     phone: profile.phone ?? null,
     upiId: profile.upiId ?? null,
+    emailVerifiedAt: profile.emailVerifiedAt ?? null,
+    sessionEpoch: profile.sessionEpoch ?? 0,
   }
 }
 
@@ -172,6 +189,7 @@ export function publicProfile(profile: Profile): PublicProfile {
     email: normalized.email,
     phone: normalized.phone,
     upiId: normalized.upiId,
+    emailVerified: Boolean(normalized.emailVerifiedAt),
     createdAt: normalized.createdAt,
   }
 }
@@ -215,6 +233,7 @@ function normalizeTripInvite(invite: TripInvite): TripInvite {
     ...invite,
     invitedEmail: invite.invitedEmail ?? null,
     invitedPhone: invite.invitedPhone ?? null,
+    invitedProfileId: invite.invitedProfileId ?? null,
     status: invite.status ?? "pending",
     respondedAt: invite.respondedAt ?? null,
     respondedByProfileId: invite.respondedByProfileId ?? null,
@@ -224,10 +243,7 @@ function normalizeTripInvite(invite: TripInvite): TripInvite {
 function normalizeContact(contact: Contact): Contact {
   return {
     ...contact,
-    source:
-      contact.source === "trip" || contact.source === "invite"
-        ? contact.source
-        : "search",
+    source: (["trip", "invite", "friend"] as const).find((s) => s === contact.source) ?? "search",
   }
 }
 

@@ -1,7 +1,7 @@
 "use client"
 
 import Link from "next/link"
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react"
+import { useMemo, useRef, type ReactNode } from "react"
 import {
   Banknote,
   Check,
@@ -17,11 +17,7 @@ import {
   TripMobileActionBar,
   TripMobileBottomNav,
 } from "@/components/trip/trip-mobile-nav"
-import {
-  drainGroupOutbox,
-  outboxPendingCount,
-  subscribeOutbox,
-} from "@/lib/client-api"
+import { TripSyncBanner } from "@/components/trip/trip-sync-banner"
 import {
   groupPaidByMember,
   paidBackReceivedForMember,
@@ -34,61 +30,6 @@ import { TripJoinLinkActions } from "@/components/trip/trip-join-link-actions"
 import type { Group, PublicProfile } from "@/lib/types"
 
 export type TripTabId = "settle" | "ledger" | "people" | "analytics" | "settings"
-
-function TripSyncBanner({
-  groupId,
-  fromCache,
-}: {
-  groupId: string
-  fromCache: boolean
-}) {
-  const [pending, setPending] = useState(() => outboxPendingCount(groupId))
-  const [online, setOnline] = useState(
-    () => typeof navigator === "undefined" || navigator.onLine
-  )
-  const [syncing, setSyncing] = useState(false)
-
-  useEffect(() => {
-    setPending(outboxPendingCount(groupId))
-    const unsub = subscribeOutbox(() => setPending(outboxPendingCount(groupId)))
-    function onOnline() {
-      setOnline(true)
-      setSyncing(true)
-      void drainGroupOutbox().finally(() => setSyncing(false))
-    }
-    function onOffline() {
-      setOnline(false)
-      setSyncing(false)
-    }
-    window.addEventListener("online", onOnline)
-    window.addEventListener("offline", onOffline)
-    return () => {
-      unsub()
-      window.removeEventListener("online", onOnline)
-      window.removeEventListener("offline", onOffline)
-    }
-  }, [groupId])
-
-  if (syncing) {
-    return <p className="mt-1 text-xs text-muted-foreground">Syncing…</p>
-  }
-  if (!online || fromCache) {
-    const waiting = pending > 0 ? ` ${pending} waiting to sync.` : ""
-    return (
-      <p className="mt-1 text-xs text-muted-foreground">
-        Saved on this phone.{waiting} Will sync when you're back online.
-      </p>
-    )
-  }
-  if (pending > 0) {
-    return (
-      <p className="mt-1 text-xs text-muted-foreground">
-        {pending} waiting to sync
-      </p>
-    )
-  }
-  return null
-}
 
 export function TripSummaryStrip({
   group,
@@ -313,7 +254,12 @@ export function TripPageChrome({
               </>
             ) : null}
           </p>
-          <TripSyncBanner groupId={group.id} fromCache={fromCache} />
+          <TripSyncBanner
+            groupId={group.id}
+            currency={group.currency}
+            tripPath={tripPath}
+            fromCache={fromCache}
+          />
         </div>
         <div className="hidden shrink-0 flex-wrap items-center gap-1.5 lg:flex lg:gap-2">
           <div className="flex items-center gap-2 rounded-lg border bg-muted/30 px-2.5 py-1.5">

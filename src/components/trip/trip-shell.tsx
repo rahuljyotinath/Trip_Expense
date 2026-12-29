@@ -17,7 +17,7 @@ export function Shell({
   compact = false,
 }: {
   children: React.ReactNode
-  health: Health | null
+  health?: Health | null
   profile: PublicProfile | null
   onHome?: () => void
   onLogout?: () => void
@@ -103,15 +103,8 @@ export function Shell({
       {health?.warning ? (
         <Alert className={compact ? "mb-2 py-2" : "mb-4"}>
           <AlertCircle />
-          <AlertTitle>Storage</AlertTitle>
+          <AlertTitle>Tripzy is having trouble</AlertTitle>
           <AlertDescription>{health.warning}</AlertDescription>
-        </Alert>
-      ) : null}
-      {health?.notice ? (
-        <Alert className={compact ? "mb-2 py-2" : "mb-4"} variant="destructive">
-          <AlertCircle />
-          <AlertTitle>Connection</AlertTitle>
-          <AlertDescription>{health.notice}</AlertDescription>
         </Alert>
       ) : null}
       <main className={compact ? "flex flex-1 flex-col" : "flex-1"}>{children}</main>

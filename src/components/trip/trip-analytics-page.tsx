@@ -1,13 +1,14 @@
 "use client"
 
 import dynamic from "next/dynamic"
-import Link from "next/link"
-import { useParams, useRouter } from "next/navigation"
+import { useRouter } from "next/navigation"
 import { useState } from "react"
+import { TripLoadError } from "@/components/trip/trip-load-error"
 import { Shell } from "@/components/trip/trip-shell"
 import { applyGroupPatchOptimistic } from "@/lib/group-patch-optimistic"
 import { TripAnalytics } from "@/components/trip/trip-analytics"
 import { TripPageChrome } from "@/components/trip/trip-page-chrome"
+import { useTripId } from "@/components/trip/use-trip-id"
 import { useTripLoad } from "@/components/trip/use-trip-load"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import {
@@ -19,6 +20,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog"
 import { Button } from "@/components/ui/button"
+import { errorText } from "@/lib/api-error"
 import { logoutUser } from "@/lib/client-api"
 import { isTripAdmin } from "@/lib/trip-invites"
 import type { Group } from "@/lib/types"
@@ -45,16 +47,14 @@ function mySeat(group: Group, profileId: string) {
 }
 
 export function TripAnalyticsPage() {
-  const params = useParams()
   const router = useRouter()
-  const rawId = params.id
-  const groupId = Array.isArray(rawId) ? rawId[0] ?? "" : String(rawId ?? "")
+  const groupId = useTripId()
   const tripPath = groupId ? `/trip/${groupId}` : "/"
 
   const {
-    health,
     profile,
     group,
+    detail,
     setGroup,
     loadError,
     loading,
@@ -76,8 +76,11 @@ export function TripAnalyticsPage() {
   }
 
   async function onLogout() {
-    await logoutUser()
-    router.replace("/login")
+    try {
+      if (await logoutUser()) router.replace("/login")
+    } catch (error) {
+      setDeskError(errorText(error))
+    }
   }
 
   function tabHref(tab: "settle" | "ledger" | "people") {
@@ -88,21 +91,8 @@ export function TripAnalyticsPage() {
     return <PageLoadFallback message="Loading analytics…" compact />
   }
 
-  if (loadError || !group) {
-    return (
-      <Shell health={health} profile={profile} compact>
-        <Alert variant="destructive">
-          <AlertCircle />
-          <AlertTitle>Trip not found</AlertTitle>
-          <AlertDescription>
-            {loadError ?? "This link may be wrong or expired."}
-          </AlertDescription>
-        </Alert>
-        <Link href="/" className="mt-4 inline-block text-sm underline underline-offset-4">
-          Back to home
-        </Link>
-      </Shell>
-    )
+  if (!group || detail?.preview) {
+    return <TripLoadError profile={profile} message={loadError} />
   }
 
   const seat = profile ? mySeat(group, profile.id) : null
@@ -111,7 +101,6 @@ export function TripAnalyticsPage() {
 
   return (
     <Shell
-      health={health}
       profile={profile}
       compact
       onHome={() => router.push("/")}
@@ -154,8 +143,8 @@ export function TripAnalyticsPage() {
           <DialogHeader>
             <DialogTitle>Import trip CSV?</DialogTitle>
             <DialogDescription>
-              This replaces everyone on the roster, every spend, and every paid-back entry on
-              this trip. Join code stays the same.
+              This replaces the names, spends, and paid-back entries on this trip with the ones
+              in the file. People keep their seat when their name is in the file.
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
@@ -180,9 +169,7 @@ export function TripAnalyticsPage() {
                   onError: setDeskError,
                   onBusy: setBusy,
                   onDone: () => setImportCsvText(null),
-                  refresh: async () => {
-                    await refreshGroup()
-                  },
+                  refresh: refreshGroup,
                 })
               }}
             >
@@ -203,10 +190,6 @@ export function TripAnalyticsPage() {
             onOpen={setExpenseOpen}
             onSaved={() => setExpenseOpen(false)}
             onGroup={setGroup}
-            onRefresh={async () => {
-              await refreshGroup()
-            }}
-            onError={setDeskError}
             onBusy={setBusy}
           />
           <PaymentDialog
@@ -215,11 +198,8 @@ export function TripAnalyticsPage() {
             profile={profile}
             busy={busy}
             onOpen={setPaymentOpen}
-            onSaved={setGroup}
-            onRefresh={async () => {
-              await refreshGroup()
-            }}
-            onError={setDeskError}
+            onSaved={() => setPaymentOpen(false)}
+            onGroup={setGroup}
             onBusy={setBusy}
           />
         </>

@@ -25,6 +25,14 @@ export function nowIso() {
   return new Date().toISOString()
 }
 
+/** Ids the browser makes up front, so a retried save cannot create a second row. */
+export function isClientId(prefix: string, id: string) {
+  return id.startsWith(`${prefix}_`) && /^[0-9a-f]{16}$/.test(id.slice(prefix.length + 1))
+}
+
+/** Today on this device's calendar, not in UTC. */
 export function todayIsoDate() {
-  return new Date().toISOString().slice(0, 10)
+  const now = new Date()
+  const pad = (value: number) => String(value).padStart(2, "0")
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`
 }

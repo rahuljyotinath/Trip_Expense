@@ -1,9 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { profileIdsForTripMutation } from "./ledger-repository"
+import { profileIdsForTrips } from "./ledger-repository"
 import { normalizeGroup } from "./types"
 
-test("profileIdsForTripMutation always includes session profile", () => {
+test("profileIdsForTrips includes the actor, the creator and everyone seated", () => {
   const group = normalizeGroup({
     id: "t1",
     name: "Trip",
@@ -19,13 +19,13 @@ test("profileIdsForTripMutation always includes session profile", () => {
     expenses: [],
     payments: [],
   })
-  const ids = profileIdsForTripMutation(group, "t1", [], [], "p_viewer")
+  const ids = profileIdsForTrips([group], [], [], ["p_viewer"])
   assert.ok(ids.includes("p_viewer"))
   assert.ok(ids.includes("p_creator"))
   assert.ok(ids.includes("p_seated"))
 })
 
-test("profileIdsForTripMutation with empty group still includes session", () => {
-  const ids = profileIdsForTripMutation(null, "t1", [], [], "p_session")
+test("profileIdsForTrips without a trip still includes the actor", () => {
+  const ids = profileIdsForTrips([], [], [], ["p_session"])
   assert.deepEqual(ids, ["p_session"])
 })

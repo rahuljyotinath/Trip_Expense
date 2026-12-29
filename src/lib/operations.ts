@@ -1,5 +1,6 @@
-import { ledgerDaysForViewer } from "@/lib/ledger-display"
-import { isGroupMember } from "@/lib/trip-access"
+import { isSoloSelfExpense, ledgerDaysForViewer } from "@/lib/ledger-display"
+import { coverRoot } from "@/lib/settle"
+import { canViewGroup, isGroupMember } from "@/lib/trip-access"
 import {
   appendLedgerDayOrder,
   expectedLedgerDayIds,
@@ -7,12 +8,13 @@ import {
   removeIdFromLedgerDayOrder,
   setLedgerDayOrder,
 } from "@/lib/ledger-day-order"
-import { joinCode, nowIso, uid } from "@/lib/ids"
-import { sharesComplete } from "@/lib/shares"
+import { isClientId, joinCode, nowIso, uid } from "@/lib/ids"
+import { exactComplete, sharesComplete } from "@/lib/shares"
 import { parseTripCsv } from "@/lib/trip-csv"
 import {
   normalizeInviteEmail,
   normalizeInvitePhone,
+  inviteProvesIdentity,
   isTripAdmin,
   profileMatchesInvite,
   joinRequestForProfile,
@@ -26,9 +28,11 @@ import {
 } from "@/lib/trip-contacts"
 import {
   normalizeGroup,
+  normalizeSplit,
   type Expense,
   type Group,
   type JoinRequest,
+  type Member,
   type Payment,
   type Profile,
   type SplitMode,
@@ -40,6 +44,13 @@ import {
 function cleanName(raw: string, max: number) {
   const name = raw.replace(/\s+/g, " ").trim()
   if (name.length < 1 || name.length > max) return null
+  return name
+}
+
+/** Trip files separate names with these characters, so a nickname cannot contain them. */
+function cleanMemberName(raw: string) {
+  const name = cleanName(raw, 40)
+  if (name && /[;|]/.test(name)) throw new Error("A nickname cannot contain ; or |")
   return name
 }
 
@@ -87,7 +98,7 @@ function buildCreateGroupMembers(
 
   if (input.roster && input.roster.length > 0) {
     for (const row of input.roster) {
-      const rowName = cleanName(row.name, 40)
+      const rowName = cleanMemberName(row.name)
       if (!rowName) continue
       let profileId = row.profileId?.trim() || null
       if (profileId) {
@@ -98,7 +109,7 @@ function buildCreateGroupMembers(
     }
   } else {
     drafts = (input.memberNames ?? [])
-      .map((item) => cleanName(item, 40))
+      .map((item) => cleanMemberName(item))
       .filter((item): item is string => Boolean(item))
       .map((name) => ({ name, profileId: null as string | null }))
   }
@@ -133,8 +144,11 @@ function buildCreateGroupMembers(
       }
       if (seenProfileIds.has(item.profileId)) continue
       seenProfileIds.add(item.profileId)
-      seenNames.add(item.name.toLowerCase())
-      unique.push(item)
+      // Two friends can share a name. Seats need different ones.
+      let name = item.name
+      for (let n = 2; seenNames.has(name.toLowerCase()); n += 1) name = `${item.name} ${n}`
+      seenNames.add(name.toLowerCase())
+      unique.push({ ...item, name })
       continue
     }
     if (seenNames.has(item.name.toLowerCase())) continue
@@ -216,6 +230,7 @@ export function updateGroup(
     name?: string
     startDate?: string | null
     endDate?: string | null
+    joinApprovalRequired?: boolean
   }
 ) {
   const group = requireGroup(store, input.groupId)
@@ -238,7 +253,13 @@ export function updateGroup(
     throw new Error("End date must be on or after the start date.")
   }
 
-  const next: Group = { ...group, name, startDate, endDate }
+  const next: Group = {
+    ...group,
+    name,
+    startDate,
+    endDate,
+    joinApprovalRequired: input.joinApprovalRequired ?? group.joinApprovalRequired,
+  }
   return { store: replaceGroup(store, next), group: next }
 }
 
@@ -253,7 +274,7 @@ export function addMember(
     throw new Error("Only a trip admin can add roster nicknames.")
   }
   requireSeated(group, actorProfileId)
-  const name = cleanName(rawName, 40)
+  const name = cleanMemberName(rawName)
   if (!name) throw new Error("Member needs a name.")
   if (group.members.some((member) => member.name.toLowerCase() === name.toLowerCase())) {
     throw new Error("That nickname is already on this trip.")
@@ -328,9 +349,26 @@ export function claimMember(
 }
 
 function requireDate(date: string) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) {
-    throw new Error("Date must be YYYY-MM-DD.")
+  const parsed = /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00Z`) : null
+  if (!parsed || Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== date) {
+    throw new Error("Pick a real date (YYYY-MM-DD).")
   }
+}
+
+const MAX_AMOUNT = 1_000_000_000
+
+function requireAmount(amount: number) {
+  const rounded = Math.round(amount * 100) / 100
+  if (!Number.isFinite(rounded) || rounded <= 0) throw new Error("Amount must be more than zero.")
+  if (rounded > MAX_AMOUNT) throw new Error("That amount is too large.")
+  return rounded
+}
+
+/** Accepts an id the browser made for a new row, and refuses anything else. */
+function requestedRowId(prefix: string, raw: string | undefined) {
+  const id = (raw ?? "").trim()
+  if (id && !isClientId(prefix, id)) throw new Error("That entry id is not valid.")
+  return id
 }
 
 function parseOptionalDate(raw: string | null | undefined) {
@@ -347,7 +385,7 @@ function requireSeated(group: Group, profileId: string) {
 }
 
 function canVoid(group: Group, profileId: string, authorId: string) {
-  return authorId === profileId || group.createdByProfileId === profileId
+  return authorId === profileId || isTripAdmin(group, profileId)
 }
 
 export function addExpense(
@@ -370,7 +408,7 @@ export function addExpense(
   const group = requireGroup(store, input.groupId)
   requireSeated(group, profile.id)
   const fields = validateExpenseInput(group, input)
-  const requestedId = (input.expenseId ?? "").trim()
+  const requestedId = requestedRowId("e", input.expenseId)
   if (requestedId) {
     const existing = group.expenses.find((item) => item.id === requestedId)
     if (existing) return { store, group }
@@ -402,9 +440,7 @@ function validateExpenseInput(
   }
 ) {
   requireDate(input.date)
-  if (!Number.isFinite(input.amount) || input.amount <= 0) {
-    throw new Error("Amount must be more than zero.")
-  }
+  const amount = requireAmount(input.amount)
   const reason = cleanName(input.reason, 120)
   if (!reason) throw new Error("What was this for?")
   if (!group.members.some((member) => member.id === input.paidByMemberId)) {
@@ -416,20 +452,23 @@ function validateExpenseInput(
     throw new Error("A selected person is not on this trip.")
   }
 
-  const split: SplitMode = input.split === "percent" ? "percent" : "equal"
+  const split = normalizeSplit(input.split)
   let shares: Record<string, number> = {}
-  if (split === "percent") {
+  if (split !== "equal") {
     shares = Object.fromEntries(
       participantIds.map((id) => [id, Math.round((Number(input.shares?.[id]) || 0) * 100) / 100])
     )
-    if (!sharesComplete(participantIds, shares)) {
-      throw new Error("Percents must be over zero and add to 100.")
-    }
+  }
+  if (split === "percent" && !sharesComplete(participantIds, shares)) {
+    throw new Error("Percents must be over zero and add to 100.")
+  }
+  if (split === "exact" && !exactComplete(participantIds, shares, amount)) {
+    throw new Error("The amounts must add up to the bill.")
   }
 
   return {
     date: input.date,
-    amount: Math.round(input.amount * 100) / 100,
+    amount,
     reason,
     paidByMemberId: input.paidByMemberId,
     participantIds,
@@ -460,7 +499,7 @@ export function updateExpense(
   const expense = group.expenses.find((item) => item.id === input.expenseId)
   if (!expense) throw new Error("Expense not found.")
   if (!canVoid(group, input.profileId, expense.createdByProfileId)) {
-    throw new Error("Only the author or trip opener can edit this spend.")
+    throw new Error("Only the author or a trip admin can edit this spend.")
   }
 
   const fields = validateExpenseInput(group, input)
@@ -489,7 +528,7 @@ export function deleteExpense(
   const expense = group.expenses.find((item) => item.id === input.expenseId)
   if (!expense) throw new Error("Expense not found.")
   if (!canVoid(group, input.profileId, expense.createdByProfileId)) {
-    throw new Error("Only the author or trip opener can delete this spend.")
+    throw new Error("Only the author or a trip admin can delete this spend.")
   }
   let next: Group = {
     ...group,
@@ -507,7 +546,7 @@ export function voidExpense(
   const expense = group.expenses.find((item) => item.id === input.expenseId)
   if (!expense) throw new Error("Expense not found.")
   if (!canVoid(group, input.profileId, expense.createdByProfileId)) {
-    throw new Error("Only the author or trip opener can cross this out.")
+    throw new Error("Only the author or a trip admin can cross this out.")
   }
   const next: Group = {
     ...group,
@@ -541,9 +580,7 @@ export function addPayment(
   const group = requireGroup(store, input.groupId)
   requireSeated(group, profile.id)
   requireDate(input.date)
-  if (!Number.isFinite(input.amount) || input.amount <= 0) {
-    throw new Error("Amount must be more than zero.")
-  }
+  const amount = requireAmount(input.amount)
   if (input.fromMemberId === input.toMemberId) {
     throw new Error("Paid-back needs two different people.")
   }
@@ -553,7 +590,7 @@ export function addPayment(
   if (!group.members.some((member) => member.id === input.toMemberId)) {
     throw new Error("Receiver is not on this trip.")
   }
-  const requestedId = (input.paymentId ?? "").trim()
+  const requestedId = requestedRowId("pay", input.paymentId)
   if (requestedId) {
     const existing = (group.payments ?? []).find((item) => item.id === requestedId)
     if (existing) return { store, group }
@@ -561,7 +598,7 @@ export function addPayment(
   const payment: Payment = {
     id: requestedId || uid("pay"),
     date: input.date,
-    amount: Math.round(input.amount * 100) / 100,
+    amount,
     fromMemberId: input.fromMemberId,
     toMemberId: input.toMemberId,
     createdByProfileId: profile.id,
@@ -571,6 +608,53 @@ export function addPayment(
   }
   let next: Group = { ...group, payments: [payment, ...(group.payments ?? [])] }
   next = appendLedgerDayOrder(next, payment.date, payment.id)
+  return { store: replaceGroup(store, next), group: next }
+}
+
+export function updatePayment(
+  store: Store,
+  input: {
+    groupId: string
+    paymentId: string
+    profileId: string
+    date: string
+    amount: number
+    fromMemberId: string
+    toMemberId: string
+  }
+) {
+  const group = requireGroup(store, input.groupId)
+  requireSeated(group, input.profileId)
+  const payment = group.payments.find((item) => item.id === input.paymentId)
+  if (!payment) throw new Error("Payment not found.")
+  if (!canVoid(group, input.profileId, payment.createdByProfileId)) {
+    throw new Error("Only the author or a trip admin can edit this.")
+  }
+  requireDate(input.date)
+  const amount = requireAmount(input.amount)
+  if (input.fromMemberId === input.toMemberId) {
+    throw new Error("Paid-back needs two different people.")
+  }
+  for (const id of [input.fromMemberId, input.toMemberId]) {
+    if (!group.members.some((member) => member.id === id)) {
+      throw new Error("That person is not on this trip.")
+    }
+  }
+  let next: Group = {
+    ...group,
+    payments: group.payments.map((item) =>
+      item.id === payment.id
+        ? {
+            ...item,
+            date: input.date,
+            amount,
+            fromMemberId: input.fromMemberId,
+            toMemberId: input.toMemberId,
+          }
+        : item
+    ),
+  }
+  next = moveIdBetweenLedgerDays(next, payment.id, payment.date, input.date)
   return { store: replaceGroup(store, next), group: next }
 }
 
@@ -611,7 +695,7 @@ export function voidPayment(
   const payment = (group.payments ?? []).find((item) => item.id === input.paymentId)
   if (!payment) throw new Error("Payment not found.")
   if (!canVoid(group, input.profileId, payment.createdByProfileId)) {
-    throw new Error("Only the author or trip opener can cross this out.")
+    throw new Error("Only the author or a trip admin can cross this out.")
   }
   const next: Group = {
     ...group,
@@ -628,6 +712,11 @@ export function voidPayment(
   return { store: replaceGroup(store, next), group: next }
 }
 
+/**
+ * Replaces the ledger from a file. People keep their seats: a name already on the roster
+ * keeps its linked account, and a linked person the file leaves out stays on the trip.
+ * Other people's solo spends stay too, because the importer cannot see them.
+ */
 export function importTripCsv(
   store: Store,
   input: { groupId: string; profileId: string; csv: string }
@@ -643,8 +732,11 @@ export function importTripCsv(
     throw new Error("Currency must be a 3-letter code.")
   }
   const startDate =
-    parsed.trip.startDate === undefined ? group.startDate : parsed.trip.startDate
-  const endDate = parsed.trip.endDate === undefined ? group.endDate : parsed.trip.endDate
+    parsed.trip.startDate === undefined
+      ? group.startDate
+      : parseOptionalDate(parsed.trip.startDate)
+  const endDate =
+    parsed.trip.endDate === undefined ? group.endDate : parseOptionalDate(parsed.trip.endDate)
   if (startDate && endDate && startDate > endDate) {
     throw new Error("End date must be on or after the start date.")
   }
@@ -652,18 +744,114 @@ export function importTripCsv(
     parsed.trip.name === undefined ? group.name : cleanName(parsed.trip.name, 60)
   if (!name) throw new Error("Trip needs a name.")
 
-  const next: Group = {
-    ...group,
+  const seatByName = new Map(group.members.map((item) => [item.name.toLowerCase(), item]))
+  const newId = new Map(
+    parsed.members.map((item) => [
+      item.id,
+      seatByName.get(item.name.toLowerCase())?.id ?? uid("m"),
+    ])
+  )
+  const seat = (id: string) => newId.get(id) ?? id
+  const members: Member[] = parsed.members.map((item) => {
+    const memberName = cleanMemberName(item.name)
+    if (!memberName) throw new Error("Member needs a name.")
+    return {
+      id: seat(item.id),
+      name: memberName,
+      profileId: seatByName.get(item.name.toLowerCase())?.profileId ?? null,
+      coveredByMemberId: item.coveredByMemberId ? seat(item.coveredByMemberId) : null,
+    }
+  })
+  const imported = new Set(members.map((item) => item.id))
+  for (const item of group.members) {
+    if (item.profileId && !imported.has(item.id)) {
+      members.push({ ...item, coveredByMemberId: null })
+      imported.add(item.id)
+    }
+  }
+  const roster: Group = { ...group, members }
+  for (const item of members) {
+    if (!item.coveredByMemberId) continue
+    // Throws on a loop.
+    coverRoot(roster, item.id)
+    const before = group.members.find((old) => old.id === item.id)
+    if (
+      before?.coveredByMemberId !== item.coveredByMemberId &&
+      !canSetCover(roster, input.profileId, item.id, item.coveredByMemberId)
+    ) {
+      item.coveredByMemberId = null
+    }
+  }
+
+  const start = Date.now()
+  const expenses: Expense[] = parsed.expenses.map((item, index) => ({
+    id: uid("e"),
+    ...validateExpenseInput(roster, {
+      ...item,
+      reason: item.reason || "Imported spend",
+      paidByMemberId: seat(item.paidByMemberId),
+      participantIds: item.participantIds.map(seat),
+      shares: Object.fromEntries(
+        Object.entries(item.shares).map(([id, share]) => [seat(id), share])
+      ),
+    }),
+    createdByProfileId: input.profileId,
+    createdAt: new Date(start + index).toISOString(),
+    voidedAt: item.voidedAt ? nowIso() : null,
+    voidedByProfileId: item.voidedAt ? input.profileId : null,
+  }))
+  const hidden = group.expenses.filter((item) => {
+    if (!isSoloSelfExpense(item) || item.createdByProfileId === input.profileId) return false
+    const payer = group.members.find((member) => member.id === item.paidByMemberId)
+    return payer?.profileId !== input.profileId && imported.has(item.paidByMemberId)
+  })
+  const payments: Payment[] = parsed.payments.map((item, index) => {
+    requireDate(item.date)
+    return {
+      ...item,
+      id: uid("pay"),
+      amount: requireAmount(item.amount),
+      fromMemberId: seat(item.fromMemberId),
+      toMemberId: seat(item.toMemberId),
+      createdByProfileId: input.profileId,
+      createdAt: new Date(start + index).toISOString(),
+      voidedAt: item.voidedAt ? nowIso() : null,
+      voidedByProfileId: item.voidedAt ? input.profileId : null,
+    }
+  })
+
+  const next = normalizeGroup({
+    ...roster,
     name,
     currency,
     startDate,
     endDate,
-    members: parsed.members,
-    expenses: parsed.expenses,
-    payments: parsed.payments,
+    expenses: [...hidden, ...expenses],
+    payments,
     ledgerDayOrder: undefined,
+  })
+  return { store: replaceGroup(store, next), group: next }
+}
+
+/**
+ * Cover moves a debt, so the person who ends up paying has to be the one who agrees.
+ * An admin can decide for a nickname nobody has claimed.
+ */
+export function canSetCover(
+  group: Group,
+  actorProfileId: string,
+  memberId: string,
+  coverId: string | null
+) {
+  const isAdmin = isTripAdmin(group, actorProfileId)
+  const owner = (id: string | null | undefined) =>
+    group.members.find((item) => item.id === id)?.profileId ?? null
+  if (coverId === null) {
+    const current = group.members.find((item) => item.id === memberId)?.coveredByMemberId
+    return isAdmin || owner(memberId) === actorProfileId || owner(current) === actorProfileId
   }
-  return { store: replaceGroup(store, normalizeGroup(next)), group: normalizeGroup(next) }
+  const payer = owner(coverRoot(group, coverId))
+  return payer ? payer === actorProfileId : isAdmin
 }
 
 export function setMemberCover(
@@ -680,29 +868,20 @@ export function setMemberCover(
   const member = group.members.find((item) => item.id === input.memberId)
   if (!member) throw new Error("Member not on this trip.")
   const coverId = input.coveredByMemberId
-  if (coverId === null) {
-    const next: Group = {
-      ...group,
-      members: group.members.map((item) =>
-        item.id === member.id ? { ...item, coveredByMemberId: null } : item
-      ),
-    }
-    return { store: replaceGroup(store, next), group: next }
-  }
   if (coverId === member.id) throw new Error("A seat cannot cover itself.")
-  if (!group.members.some((item) => item.id === coverId)) {
+  if (coverId && !group.members.some((item) => item.id === coverId)) {
     throw new Error("Cover is not on this trip.")
   }
   let walk: string | null = coverId
   const seen = new Set<string>()
-  while (walk) {
-    if (walk === member.id) {
-      throw new Error("That cover would create a loop.")
-    }
-    if (seen.has(walk)) break
+  while (walk && !seen.has(walk)) {
+    if (walk === member.id) throw new Error("That cover would create a loop.")
     seen.add(walk)
-    const nextMember = group.members.find((item) => item.id === walk)
-    walk = nextMember?.coveredByMemberId ?? null
+    const current: string = walk
+    walk = group.members.find((item) => item.id === current)?.coveredByMemberId ?? null
+  }
+  if (!canSetCover(group, input.profileId, member.id, coverId)) {
+    throw new Error("Only the person who will pay can agree to cover someone.")
   }
   const next: Group = {
     ...group,
@@ -711,6 +890,160 @@ export function setMemberCover(
     ),
   }
   return { store: replaceGroup(store, next), group: next }
+}
+
+/** How many live entries on the ledger name this seat. */
+export function memberEntryCount(group: Group, memberId: string) {
+  return (
+    group.expenses.filter(
+      (item) => item.paidByMemberId === memberId || item.participantIds.includes(memberId)
+    ).length +
+    group.payments.filter(
+      (item) => item.fromMemberId === memberId || item.toMemberId === memberId
+    ).length
+  )
+}
+
+/** Detaches an account from its seat. The nickname and its shared history stay. */
+function unlinkSeat(store: Store, group: Group, profileId: string) {
+  const seat = group.members.find((item) => item.profileId === profileId)
+  if (!seat) throw new Error("They do not have a seat on this trip.")
+  let next: Group = {
+    ...group,
+    members: group.members.map((item) =>
+      item.id === seat.id ? { ...item, profileId: null } : item
+    ),
+    adminProfileIds: (group.adminProfileIds ?? []).filter((id) => id !== profileId),
+  }
+  // Their solo spends are private, so they go too instead of passing to whoever sits here next.
+  const own = next.expenses.filter(
+    (item) => isSoloSelfExpense(item) && item.paidByMemberId === seat.id
+  )
+  for (const item of own) next = removeIdFromLedgerDayOrder(next, item.id)
+  next = { ...next, expenses: next.expenses.filter((item) => !own.includes(item)) }
+  const withRequests = replaceStoreMeta(store, {
+    joinRequests: joinRequests(store).filter(
+      (item) => !(item.groupId === group.id && item.profileId === profileId)
+    ),
+  })
+  return { store: replaceGroup(withRequests, next), group: next }
+}
+
+export function leaveTrip(store: Store, input: { groupId: string; profileId: string }) {
+  const group = requireGroup(store, input.groupId)
+  if (group.createdByProfileId === input.profileId) {
+    throw new Error("You opened this trip, so you cannot leave it. You can delete it in settings.")
+  }
+  return unlinkSeat(store, group, input.profileId)
+}
+
+/**
+ * Takes a person off the trip. A seat with entries keeps its nickname so the books
+ * still add up; a seat with none disappears.
+ */
+export function removeMember(
+  store: Store,
+  input: { groupId: string; memberId: string; profileId: string }
+) {
+  const group = requireGroup(store, input.groupId)
+  if (!isTripAdmin(group, input.profileId)) {
+    throw new Error("Only a trip admin can remove people.")
+  }
+  const member = group.members.find((item) => item.id === input.memberId)
+  if (!member) throw new Error("Member not on this trip.")
+  if (member.profileId === group.createdByProfileId) {
+    throw new Error("The person who opened the trip cannot be removed.")
+  }
+  if (member.profileId && member.profileId === input.profileId) {
+    throw new Error("Use Leave trip to take yourself off.")
+  }
+  const unlinked = member.profileId
+    ? unlinkSeat(store, group, member.profileId)
+    : { store, group }
+  const entries = memberEntryCount(unlinked.group, member.id)
+  if (entries > 0) {
+    if (member.profileId) return unlinked
+    throw new Error(
+      `${member.name} is on ${entries} ${entries === 1 ? "entry" : "entries"}. Change or delete those first.`
+    )
+  }
+  const next: Group = {
+    ...unlinked.group,
+    members: unlinked.group.members
+      .filter((item) => item.id !== member.id)
+      .map((item) =>
+        item.coveredByMemberId === member.id ? { ...item, coveredByMemberId: null } : item
+      ),
+  }
+  return { store: replaceGroup(unlinked.store, next), group: next }
+}
+
+function dropGroup(store: Store, groupId: string): Store {
+  return {
+    ...store,
+    groups: store.groups.filter((item) => item.id !== groupId),
+    joinRequests: joinRequests(store).filter((item) => item.groupId !== groupId),
+    tripInvites: tripInvites(store).filter((item) => item.groupId !== groupId),
+  }
+}
+
+export function deleteGroup(store: Store, input: { groupId: string; profileId: string }) {
+  const group = requireGroup(store, input.groupId)
+  if (group.createdByProfileId !== input.profileId) {
+    throw new Error("Only the person who opened this trip can delete it.")
+  }
+  return { store: dropGroup(store, group.id) }
+}
+
+/**
+ * Deletes an account. Trips other people use pass to an admin or the next linked person,
+ * and the rest are deleted. The row stays as an empty shell so old entries keep an author id.
+ */
+export function deleteAccount(store: Store, profileId: string) {
+  const profile = store.profiles.find((item) => item.id === profileId)
+  if (!profile) throw new Error("Profile not found.")
+  let next = store
+  for (const group of store.groups) {
+    const others = group.members
+      .map((item) => item.profileId)
+      .filter((id): id is string => Boolean(id) && id !== profileId)
+    let current = group
+    if (group.createdByProfileId === profileId) {
+      const heir = others.find((id) => (group.adminProfileIds ?? []).includes(id)) ?? others[0]
+      if (!heir) {
+        next = dropGroup(next, group.id)
+        continue
+      }
+      current = normalizeGroup({ ...group, createdByProfileId: heir })
+      next = replaceGroup(next, current)
+    }
+    if (isGroupMember(profileId, current)) next = unlinkSeat(next, current, profileId).store
+  }
+  return {
+    store: {
+      ...next,
+      joinRequests: joinRequests(next).filter((item) => item.profileId !== profileId),
+      tripInvites: tripInvites(next).filter((item) => item.invitedProfileId !== profileId),
+      contacts: (next.contacts ?? []).filter(
+        (item) => item.ownerProfileId !== profileId && item.targetProfileId !== profileId
+      ),
+      profiles: next.profiles.map((item) =>
+        item.id === profileId
+          ? {
+              ...item,
+              username: `deleted_${profileId.replace(/[^a-zA-Z0-9]/g, "")}`,
+              passwordHash: "",
+              name: "Deleted account",
+              email: null,
+              phone: null,
+              upiId: null,
+              emailVerifiedAt: null,
+              sessionEpoch: (item.sessionEpoch ?? 0) + 1,
+            }
+          : item
+      ),
+    },
+  }
 }
 
 export function groupsForProfile(store: Store, profileId: string) {
@@ -769,38 +1102,39 @@ export function sendTripInvite(
     throw new Error("Only the trip admin can send invites.")
   }
   requireSeated(group, input.profileId)
-  let invitedEmail = normalizeInviteEmail(input.email)
-  let invitedPhone = normalizeInvitePhone(input.phone)
-  const targetId = input.targetProfileId?.trim()
-  if (targetId) {
-    const target = store.profiles.find((item) => item.id === targetId)
-    if (target) {
-      invitedEmail = invitedEmail ?? normalizeInviteEmail(target.email)
-      invitedPhone = invitedPhone ?? normalizeInvitePhone(target.phone)
-    }
+  let target = input.targetProfileId?.trim()
+    ? store.profiles.find((item) => item.id === input.targetProfileId?.trim())
+    : null
+  const typed = input.email?.trim() ?? ""
+  if (!target && typed) target = findProfileForContactSearch(store, typed)
+  const isEmail = typed.includes("@") && !typed.startsWith("@")
+  if (!target && typed && !isEmail) {
+    throw new Error("No one on Tripzy has that username.")
   }
-  if (!invitedEmail && !invitedPhone && input.email?.trim()) {
-    const found = findProfileForContactSearch(store, input.email.trim())
-    if (found) {
-      invitedEmail = normalizeInviteEmail(found.email)
-      invitedPhone = normalizeInvitePhone(found.phone)
-    }
-  }
-  if (!invitedEmail && !invitedPhone && input.phone?.trim()) {
-    const found = findProfileForContactSearch(store, input.phone.trim())
-    if (found) {
-      invitedEmail = normalizeInviteEmail(found.email)
-      invitedPhone = normalizeInvitePhone(found.phone)
-    }
-  }
-  if (!invitedEmail && !invitedPhone) {
+  // A named account is enough. Its email and phone stay private from the trip admin.
+  const invitedEmail = target ? null : normalizeInviteEmail(typed)
+  const invitedPhone = target ? null : normalizeInvitePhone(input.phone)
+  if (!target && !invitedEmail && !invitedPhone) {
     throw new Error("Enter an email, phone, or @username to invite.")
   }
+  if (target && isGroupMember(target.id, group)) {
+    throw new Error("They are already on this trip.")
+  }
+  const repeat = tripInvites(store).find(
+    (item) =>
+      item.groupId === group.id &&
+      item.status === "pending" &&
+      (target
+        ? item.invitedProfileId === target.id
+        : item.invitedEmail === invitedEmail && item.invitedPhone === invitedPhone)
+  )
+  if (repeat) return { store, group, invite: repeat }
   const invite: TripInvite = {
     id: uid("inv"),
     groupId: group.id,
     invitedEmail,
     invitedPhone,
+    invitedProfileId: target?.id ?? null,
     status: "pending",
     createdByProfileId: input.profileId,
     createdAt: nowIso(),
@@ -810,8 +1144,6 @@ export function sendTripInvite(
   let next = replaceStoreMeta(store, {
     tripInvites: [...tripInvites(store), invite],
   })
-  const target =
-    store.profiles.find((item) => profileMatchesInvite(item, invite)) ?? null
   if (target) {
     next = upsertContactInStore(next, {
       ownerProfileId: input.profileId,
@@ -848,7 +1180,7 @@ export function addContact(
   if (!target && store.profiles.length > 0) {
     throw new Error("Profile not found.")
   }
-  const source = input.source ?? (input.query ? "friend" : "friend")
+  const source = input.source ?? "friend"
   const next = upsertContactInStore(store, {
     ownerProfileId: ownerId,
     targetProfileId: targetId,
@@ -877,29 +1209,30 @@ export function removeContact(
 
 export { findProfileForContactSearch, listContactsForProfile } from "@/lib/trip-contacts"
 
-function upsertApprovedJoinRequest(
+/** Records where someone stands with a trip. Each person has one row per trip. */
+function putJoinRequest(
   store: Store,
   groupId: string,
-  profileId: string
-): Store {
+  profileId: string,
+  status: "pending" | "approved"
+) {
   const existing = joinRequestForProfile(store, groupId, profileId)
-  const list = joinRequests(store)
-  if (existing?.status === "approved") return store
-  const row: JoinRequest = existing
-    ? { ...existing, status: "approved", decidedAt: nowIso(), decidedByProfileId: null }
-    : {
-        id: uid("jr"),
-        groupId,
-        profileId,
-        status: "approved",
-        createdAt: nowIso(),
-        decidedAt: nowIso(),
-        decidedByProfileId: null,
-      }
-  const nextList = existing
-    ? list.map((item) => (item.id === existing.id ? row : item))
-    : [...list, row]
-  return replaceStoreMeta(store, { joinRequests: nextList })
+  if (existing && (existing.status === "approved" || existing.status === status)) {
+    return { store, joinRequest: existing }
+  }
+  const joinRequest: JoinRequest = {
+    id: existing?.id ?? uid("jr"),
+    groupId,
+    profileId,
+    status,
+    createdAt: existing?.createdAt ?? nowIso(),
+    decidedAt: status === "approved" ? nowIso() : null,
+    decidedByProfileId: null,
+  }
+  const list = existing
+    ? joinRequests(store).map((item) => (item.id === existing.id ? joinRequest : item))
+    : [...joinRequests(store), joinRequest]
+  return { store: replaceStoreMeta(store, { joinRequests: list }), joinRequest }
 }
 
 export function acceptTripInvite(
@@ -927,10 +1260,14 @@ export function acceptTripInvite(
         }
       : item
   )
-  let next = replaceStoreMeta(store, { tripInvites: updatedInvites })
-  next = upsertApprovedJoinRequest(next, invite.groupId, profile.id)
+  const { store: next, joinRequest } = putJoinRequest(
+    replaceStoreMeta(store, { tripInvites: updatedInvites }),
+    invite.groupId,
+    profile.id,
+    inviteProvesIdentity(profile, invite) ? "approved" : "pending"
+  )
   const group = requireGroup(next, invite.groupId)
-  return { store: next, group, inviteId: invite.id }
+  return { store: next, group, inviteId: invite.id, joinRequest }
 }
 
 export function declineTripInvite(
@@ -969,6 +1306,7 @@ export function revokeTripInvite(
   }
   const invite = tripInvites(store).find((item) => item.id === input.inviteId)
   if (!invite || invite.groupId !== group.id) throw new Error("Invite not found.")
+  if (invite.status !== "pending") throw new Error("That invite is no longer open.")
   const updatedInvites = tripInvites(store).map((item) =>
     item.id === invite.id
       ? { ...item, status: "revoked" as const, respondedAt: nowIso() }
@@ -991,25 +1329,12 @@ export function requestJoin(
   if (isGroupMember(input.profileId, group)) {
     throw new Error("You are already on this trip.")
   }
-  const existing = joinRequestForProfile(store, group.id, profile.id)
-  if (existing?.status === "pending") {
-    return { store, group, joinRequest: existing }
-  }
-  if (existing?.status === "approved") {
-    return { store, group, joinRequest: existing }
-  }
-  const joinRequest: JoinRequest = {
-    id: uid("jr"),
-    groupId: group.id,
-    profileId: profile.id,
-    status: "pending",
-    createdAt: nowIso(),
-    decidedAt: null,
-    decidedByProfileId: null,
-  }
-  const next = replaceStoreMeta(store, {
-    joinRequests: [...joinRequests(store), joinRequest],
-  })
+  const { store: next, joinRequest } = putJoinRequest(
+    store,
+    group.id,
+    profile.id,
+    group.joinApprovalRequired ? "pending" : "approved"
+  )
   return { store: next, group, joinRequest }
 }
 
@@ -1069,14 +1394,15 @@ export function rejectJoinRequest(
 
 export function claimMemberWithJoinApproval(
   store: Store,
-  input: { groupId: string; memberId: string; profileId: string }
+  input: { groupId: string; memberId: string; profileId: string; code?: string | null }
 ) {
   const group = requireGroup(store, input.groupId)
-  if (group.joinApprovalRequired && !isGroupMember(input.profileId, group)) {
-    const request = joinRequestForProfile(store, group.id, input.profileId)
-    if (!request || request.status !== "approved") {
-      throw new Error("Trip admin must approve your join request before you claim a seat.")
-    }
+  const allowed = canViewGroup(input.profileId, group, {
+    joinCode: input.code,
+    joinRequests: joinRequests(store),
+  })
+  if (!allowed) {
+    throw new Error("Trip admin must approve your join request before you claim a seat.")
   }
   return claimMember(store, input)
 }
