@@ -1,12 +1,8 @@
-import { resolveSessionSecret } from "@/lib/auth-crypto"
-import {
-  probePostgres,
-  readLedgerHealthStats,
-  storageErrorMessage,
-  storageMode,
-} from "@/lib/db"
-import { json } from "@/lib/http"
 import { connection } from "next/server"
+import { resolveSessionSecret } from "@/lib/auth-crypto"
+import { probePostgres, storageMode } from "@/lib/db"
+import { json } from "@/lib/http"
+import { mailReady } from "@/lib/mailer"
 
 function sessionReady() {
   try {
@@ -17,34 +13,16 @@ function sessionReady() {
   }
 }
 
+/** Public, so it says what works and nothing about how many people use the app. */
 export async function GET() {
   await connection()
   const mode = storageMode()
-  const ready = sessionReady()
-  if (mode === "postgres") {
-    const [postgres, stats] = await Promise.all([
-      probePostgres(),
-      readLedgerHealthStats(),
-    ])
-    return json({
-      mode,
-      connected: postgres.connected,
-      warning: storageErrorMessage(postgres),
-      error: postgres.error,
-      ledgerVersion: postgres.version ?? null,
-      ledgerDataBytes: stats?.ledgerDataBytes ?? null,
-      profileCount: stats?.profileCount ?? null,
-      tripCount: stats?.tripCount ?? null,
-      expenseCount: stats?.expenseCount ?? null,
-      paymentCount: stats?.paymentCount ?? null,
-      sessionReady: ready,
-    })
-  }
-  return json({
-    mode,
-    connected: mode === "local",
-    warning: storageErrorMessage(),
-    error: null,
-    sessionReady: ready,
-  })
+  const connected = mode === "postgres" ? (await probePostgres()).connected : mode === "local"
+  const warning =
+    mode === "unconfigured"
+      ? "This site has no database connected yet."
+      : connected
+        ? null
+        : "Tripzy cannot reach its database right now."
+  return json({ mode, connected, warning, sessionReady: sessionReady(), mailReady: mailReady() })
 }

@@ -23,7 +23,15 @@ export function sharesComplete(ids: string[], shares: Record<string, number>) {
   return shareTotal(ids, shares) === 10000
 }
 
-export function allocatePercent(
+/** Exact amounts are complete when they add up to the bill. A person may owe nothing. */
+export function exactComplete(ids: string[], shares: Record<string, number>, amount: number) {
+  if (ids.length === 0) return false
+  if (ids.some((id) => !Number.isFinite(shares[id]) || shares[id] < 0)) return false
+  return shareTotal(ids, shares) === Math.round(amount * 100)
+}
+
+/** Splits a total by weight: percentages, or exact amounts that add up to it. */
+export function allocateByWeight(
   totalPaise: number,
   ids: string[],
   shares: Record<string, number>

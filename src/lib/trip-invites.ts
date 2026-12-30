@@ -7,13 +7,17 @@ export function normalizeInviteEmail(raw: string | null | undefined): string | n
 
 export function normalizeInvitePhone(raw: string | null | undefined): string | null {
   const digits = (raw ?? "").replace(/\D/g, "")
-  return digits.length >= 10 ? digits : null
+  if (digits.length < 10) return null
+  const local = digits.replace(/^0+/, "")
+  // Indian numbers are written with and without 91, so store them one way.
+  return local.length === 10 ? `91${local}` : local
 }
 
 export function profileMatchesInvite(
-  profile: Pick<Profile, "email" | "phone">,
+  profile: Pick<Profile, "email" | "phone"> & { id?: string },
   invite: TripInvite
 ): boolean {
+  if (invite.invitedProfileId) return invite.invitedProfileId === profile.id
   const email = normalizeInviteEmail(profile.email)
   const phone = normalizeInvitePhone(profile.phone)
   const inviteEmail = normalizeInviteEmail(invite.invitedEmail)
@@ -21,6 +25,18 @@ export function profileMatchesInvite(
   if (inviteEmail && email && inviteEmail === email) return true
   if (invitePhone && phone && invitePhone === phone) return true
   return false
+}
+
+/**
+ * True when the invite proves who this is: it names the account, or the email is verified.
+ * Anyone can type any phone or email, so other matches still need an admin's approval.
+ */
+export function inviteProvesIdentity(profile: Profile, invite: TripInvite): boolean {
+  if (invite.invitedProfileId) return invite.invitedProfileId === profile.id
+  const invited = normalizeInviteEmail(invite.invitedEmail)
+  return Boolean(
+    invited && profile.emailVerifiedAt && normalizeInviteEmail(profile.email) === invited
+  )
 }
 
 export function isTripAdmin(group: Group, profileId: string): boolean {

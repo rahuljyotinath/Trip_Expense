@@ -12,11 +12,11 @@ import {
 } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
-import type { KnownContact, PendingJoinRequestRow } from "@/lib/client-api"
-import type { Group, PublicProfile, TripInvite } from "@/lib/types"
+import type { Friend, PendingInviteRow, PendingJoinRequestRow } from "@/lib/client-api"
+import type { Group, PublicProfile } from "@/lib/types"
 import { useEffect, useState } from "react"
 import { TripJoinLinkActions } from "@/components/trip/trip-join-link-actions"
-import { fetchKnownContacts } from "@/lib/client-api"
+import { fetchFriends } from "@/lib/client-api"
 
 export function TripAdminInvitesPanel({
   group,
@@ -32,21 +32,22 @@ export function TripAdminInvitesPanel({
   group: Group
   profile: PublicProfile
   busy: boolean
-  pendingTripInvites: TripInvite[]
+  pendingTripInvites: PendingInviteRow[]
   pendingJoinRequests: PendingJoinRequestRow[]
   onGroup: (group: Group) => void
   onError: (message: string | null) => void
   onBusy: (value: boolean) => void
   onRefresh: () => Promise<void>
 }) {
-  const [knownContacts, setKnownContacts] = useState<KnownContact[]>([])
+  const [knownContacts, setKnownContacts] = useState<Friend[]>([])
   const [inviteEmail, setInviteEmail] = useState("")
   const [invitePhone, setInvitePhone] = useState("")
   const [inviteContactId, setInviteContactId] = useState("")
   const [inviteTargetProfileId, setInviteTargetProfileId] = useState("")
+  const [sent, setSent] = useState<string | null>(null)
 
   useEffect(() => {
-    void fetchKnownContacts()
+    void fetchFriends()
       .then(setKnownContacts)
       .catch(() => setKnownContacts([]))
   }, [])
@@ -135,7 +136,12 @@ export function TripAdminInvitesPanel({
               onError,
               onBusy,
               refresh: onRefresh,
-              onDone: () => {
+              onDone: (answer) => {
+                setSent(
+                  answer?.mailed
+                    ? "Invite emailed."
+                    : "Invite saved. They see it when they sign in. Send them the link too."
+                )
                 setInviteEmail("")
                 setInvitePhone("")
                 setInviteContactId("")
@@ -146,6 +152,11 @@ export function TripAdminInvitesPanel({
         >
           Send invite
         </Button>
+        {sent ? (
+          <p className="text-xs text-muted-foreground" role="status">
+            {sent}
+          </p>
+        ) : null}
         {pendingTripInvites.length > 0 ? (
           <div className="space-y-1 text-sm">
             <p className="font-medium">Pending invites</p>
@@ -155,7 +166,7 @@ export function TripAdminInvitesPanel({
                 className="flex items-center justify-between gap-2 rounded border px-2 py-1"
               >
                 <span className="truncate text-muted-foreground">
-                  {invite.invitedEmail ?? invite.invitedPhone ?? "—"}
+                  {invite.invitedName ?? invite.invitedEmail ?? invite.invitedPhone ?? "—"}
                 </span>
                 <Button
                   variant="ghost"

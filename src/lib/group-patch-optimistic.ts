@@ -1,4 +1,4 @@
-import { commitGroupPatch, fetchGroup } from "@/lib/client-api"
+import { commitGroupPatch, type PatchAnswer } from "@/lib/client-api"
 import type { Group, PublicProfile } from "@/lib/types"
 
 export function applyGroupPatchOptimistic(input: {
@@ -8,30 +8,28 @@ export function applyGroupPatchOptimistic(input: {
   onGroup: (next: Group) => void
   onError: (message: string | null) => void
   onBusy: (busy: boolean) => void
-  onDone?: () => void
+  onDone?: (answer?: PatchAnswer) => void
+  /** Runs after changes the server had to answer, for lists that are not part of the trip. */
   refresh?: () => Promise<void>
 }) {
-  const { group, profile, body, onGroup, onError, onBusy, onDone } = input
+  const { group, profile, body, onGroup, onError, onBusy, onDone, refresh } = input
   onBusy(true)
   onError(null)
-  commitGroupPatch(
+  void commitGroupPatch(
     group,
     body,
     {
-      onApplied: (next) => {
-        onGroup(next)
+      onApplied: (next, answer) => {
+        if (!answer?.preview) onGroup(next)
         onBusy(false)
-        onDone?.()
+        onDone?.(answer)
+        if (answer && !answer.preview) void refresh?.().catch(() => {})
       },
       onError: (message) => {
         onError(message)
         onBusy(false)
       },
-      onReconciled: (next) => {
-        onGroup(next)
-        onError(null)
-      },
-      fetchLatest: () => fetchGroup(group.id),
+      onReconciled: onGroup,
     },
     profile
   )

@@ -75,6 +75,7 @@ export function verifyPassword(password: string, stored: string) {
 
 type SessionPayload = {
   profileId: string
+  epoch?: number
   exp: number
 }
 
@@ -84,15 +85,20 @@ function signPayload(payload: SessionPayload) {
   return `${body}.${sig}`
 }
 
-export function createSessionToken(profileId: string) {
+export function createSessionToken(profileId: string, epoch = 0) {
   const payload: SessionPayload = {
     profileId,
+    epoch,
     exp: Math.floor(Date.now() / 1000) + SESSION_TTL_SEC,
   }
   return signPayload(payload)
 }
 
 export function readSessionToken(token: string | undefined | null) {
+  return readSession(token)?.profileId ?? null
+}
+
+export function readSession(token: string | undefined | null) {
   if (!token) return null
   const [body, sig] = token.split(".")
   if (!body || !sig) return null
@@ -103,7 +109,7 @@ export function readSessionToken(token: string | undefined | null) {
   try {
     const payload = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as SessionPayload
     if (!payload.profileId || payload.exp < Math.floor(Date.now() / 1000)) return null
-    return payload.profileId
+    return { profileId: payload.profileId, epoch: payload.epoch ?? 0 }
   } catch {
     return null
   }

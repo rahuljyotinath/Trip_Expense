@@ -1,15 +1,14 @@
 /**
- * Seed a tagged QA trip on Postgres (production ledger).
+ * Seeds a tagged QA trip in Postgres, owned by an account that already exists.
  *
- *   POSTGRES_URL=... npx tsx scripts/seed-qa-trip.ts
- *
- * Optional: QA_CREATOR_PROFILE_ID (defaults to first profile in ledger)
+ *   QA_CREATOR_PROFILE_ID=p_... npm run qa:seed
  */
 import { addExpense, addPayment, createGroup } from "../src/lib/operations"
 import type { Group, Store } from "../src/lib/types"
-import { mutateLedger, postgresUrl } from "./lib/ledger-postgres"
+import { closeSql, updateStore } from "../src/lib/db"
+import { loadEnv, requirePostgresUrl } from "./env"
+import { QA_PREFIX } from "./qa-prefix"
 
-const QA_PREFIX = "[QA-TEMP]"
 const MEMBER_NAMES = [
   "QA Alex",
   "QA Blake",
@@ -43,14 +42,7 @@ function dateInRange(start: string, dayOffset: number) {
   return d.toISOString().slice(0, 10)
 }
 
-function seedTrip(store: Store): { store: Store; group: Group } {
-  const creatorId =
-    process.env.QA_CREATOR_PROFILE_ID?.trim() ||
-    store.profiles[0]?.id ||
-    ""
-  if (!creatorId) {
-    throw new Error("Ledger has no profiles. Set QA_CREATOR_PROFILE_ID.")
-  }
+function seedTrip(store: Store, creatorId: string): { store: Store; group: Group } {
   const creator = store.profiles.find((p) => p.id === creatorId)
   if (!creator) throw new Error(`Profile not found: ${creatorId}`)
 
@@ -145,27 +137,18 @@ function seedTrip(store: Store): { store: Store; group: Group } {
 }
 
 async function main() {
-  if (!postgresUrl()) {
-    console.error("Set POSTGRES_URL or DATABASE_URL.")
-    process.exit(1)
-  }
-
-  const { group } = await mutateLedger((store) => seedTrip(store))
-  console.log(
-    JSON.stringify(
-      {
-        groupId: group.id,
-        code: group.code,
-        name: group.name,
-        members: group.members.length,
-        expenses: group.expenses.length,
-        payments: (group.payments ?? []).length,
-        tripUrl: `https://trip-expense-balancer-rahuljyotinath-8458s-projects.vercel.app/trip/${group.id}`,
-      },
-      null,
-      2
+  loadEnv()
+  requirePostgresUrl()
+  const creatorId = process.env.QA_CREATOR_PROFILE_ID?.trim() ?? ""
+  if (!creatorId) throw new Error("Set QA_CREATOR_PROFILE_ID to the account that should own the trip.")
+  try {
+    const { group } = await updateStore({ profileIds: [creatorId] }, (store) =>
+      seedTrip(store, creatorId)
     )
-  )
+    console.log({ path: `/trip/${group.id}`, code: group.code, name: group.name })
+  } finally {
+    await closeSql()
+  }
 }
 
 main().catch((error) => {

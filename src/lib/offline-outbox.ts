@@ -1,46 +1,53 @@
+import { ApiError, errorText, isNetworkError } from "@/lib/api-error"
 import { uid } from "@/lib/ids"
 
+/** Changes waiting to reach the server. */
 export const OUTBOX_KEY = "waybill.outbox"
+/** Changes the server refused. They stay here until the person retries or discards them. */
+export const REFUSED_KEY = "waybill.outbox.refused"
 
 export type OutboxOp = {
   opId: string
   groupId: string
+  /** Whose change this is. It is only ever sent while they are signed in. */
+  actorId?: string
   body: Record<string, unknown>
   createdAt: string
+  attempts?: number
 }
+
+export type RefusedOp = OutboxOp & { reason: string }
 
 export type OutboxStorage = {
   getItem(key: string): string | null
   setItem(key: string, value: string): void
-  removeItem?(key: string): void
 }
+
+/** Why a drain stopped with changes still waiting. */
+export type PauseReason = "offline" | "server" | "signed-out"
 
 export type DrainResult = {
   sent: number
   remaining: number
-  paused: boolean
-  dropped: number
-  error?: unknown
-  droppedError?: unknown
+  refused: RefusedOp[]
+  paused: PauseReason | null
 }
 
 export type DrainHooks = {
+  actorId: string
   isOnline: () => boolean
   send: (op: OutboxOp) => Promise<unknown>
-  isRetryable?: (error: unknown) => boolean
-  onSent?: (op: OutboxOp, result: unknown) => void
 }
 
-function readOps(storage: OutboxStorage): OutboxOp[] {
+const MAX_ATTEMPTS = 8
+
+function readList<T extends OutboxOp>(storage: OutboxStorage, key: string): T[] {
   try {
-    const raw = storage.getItem(OUTBOX_KEY)
-    if (!raw) return []
-    const parsed = JSON.parse(raw) as unknown
+    const parsed = JSON.parse(storage.getItem(key) ?? "[]") as unknown
     if (!Array.isArray(parsed)) return []
-    return parsed.filter((item): item is OutboxOp => {
-      if (!item || typeof item !== "object") return false
-      const row = item as Partial<OutboxOp>
-      return Boolean(row.opId && row.groupId && row.body && typeof row.body === "object")
+    return parsed.filter((item): item is T => {
+      const row = item as Partial<OutboxOp> | null
+      return Boolean(row?.opId && row.groupId && row.body && typeof row.body === "object")
     })
   } catch {
     return []
@@ -54,12 +61,10 @@ export function memoryStorage(): OutboxStorage {
     setItem: (key, value) => {
       data.set(key, value)
     },
-    removeItem: (key) => {
-      data.delete(key)
-    },
   }
 }
 
+/** Gives new rows their id up front, so sending the same change twice saves it once. */
 export function withClientPatchIds(
   body: Record<string, unknown>,
   mint: (prefix: string) => string = uid
@@ -71,56 +76,75 @@ export function withClientPatchIds(
   if (next.action === "add-payment" && !String(next.paymentId ?? "").trim()) {
     next.paymentId = mint("pay")
   }
-  if (!String(next.clientOpId ?? "").trim()) {
-    next.clientOpId = mint("op")
-  }
   return next
 }
 
-export function isNetworkError(error: unknown) {
-  if (error instanceof TypeError) return true
-  const message = error instanceof Error ? error.message : String(error)
-  return /timed out|failed to fetch|networkerror|load failed|network/i.test(message)
-}
-
-export function isRetryableSyncError(error: unknown) {
-  if (isNetworkError(error)) return true
-  const message = error instanceof Error ? error.message : String(error)
-  if (/unconfigured/i.test(message)) return true
-  if (/sign in again|profile not found|forbidden|version conflict|not on the ledger/i.test(message)) {
-    return false
-  }
-  return false
+/**
+ * wait: keep it and stop, the connection or server is down.
+ * count: keep it and stop, but give up after a few tries.
+ * signed-out: keep it until they sign in again.
+ * refuse: the server will never accept it as it is.
+ */
+export function syncFailure(error: unknown): "wait" | "count" | "signed-out" | "refuse" {
+  if (isNetworkError(error)) return "wait"
+  if (!(error instanceof ApiError)) return "count"
+  if (error.status === 401) return "signed-out"
+  if ([408, 429, 502, 503, 504].includes(error.status)) return "wait"
+  if (error.status === 409 || error.status >= 500) return "count"
+  return "refuse"
 }
 
 export function createOutbox(storage: OutboxStorage) {
   const listeners = new Set<() => void>()
 
-  function write(ops: OutboxOp[]) {
-    storage.setItem(OUTBOX_KEY, JSON.stringify(ops))
-    for (const listener of listeners) listener()
-  }
+  const notify = () => listeners.forEach((listener) => listener())
+  const list = () => readList<OutboxOp>(storage, OUTBOX_KEY)
+  const refused = () => readList<RefusedOp>(storage, REFUSED_KEY)
 
-  function list() {
-    return readOps(storage)
+  // Each write re-reads first: a new change can be queued while an older one is being sent.
+  function update(change: (ops: OutboxOp[]) => OutboxOp[]) {
+    storage.setItem(OUTBOX_KEY, JSON.stringify(change(list())))
   }
+  function updateRefused(change: (ops: RefusedOp[]) => RefusedOp[]) {
+    storage.setItem(REFUSED_KEY, JSON.stringify(change(refused())))
+  }
+  const belongsTo = (actorId: string) => (op: OutboxOp) => !op.actorId || op.actorId === actorId
 
   return {
     list,
-    pendingCount(groupId?: string) {
-      const ops = list()
-      if (!groupId) return ops.length
-      return ops.filter((item) => item.groupId === groupId).length
+    refused,
+    pendingFor(actorId: string, groupId?: string) {
+      return list().filter(
+        (op) => belongsTo(actorId)(op) && (!groupId || op.groupId === groupId)
+      )
+    },
+    refusedFor(actorId: string, groupId?: string) {
+      return refused().filter(
+        (op) => belongsTo(actorId)(op) && (!groupId || op.groupId === groupId)
+      )
     },
     enqueue(op: OutboxOp) {
-      const ops = list()
-      if (ops.some((item) => item.opId === op.opId)) return ops
-      const next = [...ops, op]
-      write(next)
-      return next
+      update((ops) => (ops.some((item) => item.opId === op.opId) ? ops : [...ops, op]))
+      notify()
     },
-    clear() {
-      write([])
+    /** Puts a refused change back in the queue. */
+    retry(opId: string) {
+      const op = refused().find((item) => item.opId === opId)
+      if (!op) return
+      const { opId: id, groupId, actorId, body, createdAt } = op
+      update((ops) => [...ops, { opId: id, groupId, actorId, body, createdAt }])
+      updateRefused((ops) => ops.filter((item) => item.opId !== opId))
+      notify()
+    },
+    discard(opId: string) {
+      updateRefused((ops) => ops.filter((item) => item.opId !== opId))
+      notify()
+    },
+    /** Forgets everything one person has waiting, for when their account is deleted. */
+    clearFor(actorId: string) {
+      update((ops) => ops.filter((op) => !belongsTo(actorId)(op)))
+      updateRefused((ops) => ops.filter((op) => !belongsTo(actorId)(op)))
+      notify()
     },
     subscribe(listener: () => void) {
       listeners.add(listener)
@@ -129,28 +153,36 @@ export function createOutbox(storage: OutboxStorage) {
       }
     },
     async drain(hooks: DrainHooks): Promise<DrainResult> {
-      if (!hooks.isOnline()) {
-        return { sent: 0, remaining: list().length, paused: true, dropped: 0, droppedError: undefined }
+      const mine = () => list().filter(belongsTo(hooks.actorId))
+      const result: DrainResult = { sent: 0, remaining: 0, refused: [], paused: null }
+      const stop = (paused: PauseReason | null) => {
+        notify()
+        return { ...result, remaining: mine().length, paused }
       }
-      let sent = 0
-      let dropped = 0
-      let droppedError: unknown
+      if (!hooks.isOnline()) return stop("offline")
+
       while (true) {
-        const ops = list()
-        const head = ops[0]
-        if (!head) return { sent, remaining: 0, paused: false, dropped, droppedError }
+        const op = mine()[0]
+        if (!op) return stop(null)
         try {
-          const result = await hooks.send(head)
-          write(ops.slice(1))
-          sent += 1
-          hooks.onSent?.(head, result)
+          await hooks.send(op)
+          update((ops) => ops.filter((item) => item.opId !== op.opId))
+          result.sent += 1
         } catch (error) {
-          if (hooks.isRetryable?.(error) ?? isRetryableSyncError(error)) {
-            return { sent, remaining: list().length, paused: true, dropped, error, droppedError }
+          const failure = syncFailure(error)
+          if (failure === "signed-out") return stop("signed-out")
+          if (failure === "wait") return stop(isNetworkError(error) ? "offline" : "server")
+          const attempts = (op.attempts ?? 0) + 1
+          if (failure === "count" && attempts < MAX_ATTEMPTS) {
+            update((ops) =>
+              ops.map((item) => (item.opId === op.opId ? { ...item, attempts } : item))
+            )
+            return stop("server")
           }
-          write(ops.slice(1))
-          dropped += 1
-          droppedError = error
+          const row: RefusedOp = { ...op, attempts, reason: errorText(error) }
+          updateRefused((ops) => [...ops, row])
+          update((ops) => ops.filter((item) => item.opId !== op.opId))
+          result.refused.push(row)
         }
       }
     },
@@ -162,10 +194,8 @@ export type Outbox = ReturnType<typeof createOutbox>
 let singleton: Outbox | null = null
 
 export function browserOutbox(): Outbox {
-  if (!singleton) {
-    const storage =
-      typeof window !== "undefined" ? window.localStorage : memoryStorage()
-    singleton = createOutbox(storage)
-  }
+  singleton ??= createOutbox(
+    typeof window !== "undefined" ? window.localStorage : memoryStorage()
+  )
   return singleton
 }

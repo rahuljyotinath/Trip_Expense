@@ -1,22 +1,8 @@
 # Performance measurement (Tripzy)
 
-## Ledger size (production)
+## Server
 
-`GET /api/health` when `mode === "postgres"`:
-
-- **`ledgerDataBytes`** — legacy blob size (if `ledger_store` row still present)
-- **`profileCount`**, **`tripCount`**, **`expenseCount`**, **`paymentCount`** — relational ledger (after migration 002)
-
-```bash
-curl -sS "$APP_URL/api/health" | jq '{
-  mode, connected, ledgerVersion,
-  ledgerDataBytes, tripCount, expenseCount
-}'
-```
-
-Relational mode: PATCH cost scales with **one trip’s** expense/payment rows, not `ledgerDataBytes`.
-
-Auth and list endpoints use **indexed single-row** or **scoped** reads (login by username, contacts by owner, trip mutations without loading every profile).
+A trip change locks and loads **one trip**, and writes only the rows that changed. Reads are scoped: sign-in by username, home by seat, contacts by owner. For table sizes, use the Supabase dashboard. `/api/health` is public and only says what works.
 
 ## Browser (trip open)
 

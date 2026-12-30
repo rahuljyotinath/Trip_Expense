@@ -1,92 +1,70 @@
-import { profileFromId } from "@/lib/auth-ops"
+import { limitRate } from "@/lib/auth-store"
 import {
+  readContactStore,
   readGroupByCode,
   readGroupsForProfile,
-  readStoreForContacts,
-  readStoreLedgerMeta,
-  storageMode,
+  readTripMeta,
   updateStore,
 } from "@/lib/db"
-import { fail, json, readBody } from "@/lib/http"
-import { connection } from "next/server"
-import { sessionProfileId } from "@/lib/session"
-import { joinRequestForProfile } from "@/lib/trip-invites"
+import { json, readBody, route, text } from "@/lib/http"
 import { createGroup, type RosterEntry } from "@/lib/operations"
+import { requireProfile } from "@/lib/session"
+import { canViewGroup, groupForViewer, tripPreview } from "@/lib/trip-access"
 import { assertRosterProfileIdsAreFriends } from "@/lib/trip-contacts"
-import { emptyStore } from "@/lib/types"
 
-export async function GET(request: Request) {
-  if (storageMode() === "unconfigured") {
-    return json({ error: "unconfigured" }, 503)
+export const GET = route(async (request) => {
+  const { id } = await requireProfile()
+  const params = new URL(request.url).searchParams
+  const code = params.get("code")
+  if (code) {
+    await limitRate(`code:${id}`, 30, 10)
+    const group = await readGroupByCode(code)
+    if (!group) return json({ error: "No trip uses that code." }, 404)
+    const { joinRequests } = await readTripMeta(group.id)
+    const joinRequest = joinRequests.find((item) => item.profileId === id) ?? null
+    const allowed = canViewGroup(id, group, { joinCode: code, joinRequests })
+    return json({
+      group: allowed ? groupForViewer(group, id) : tripPreview(group),
+      preview: !allowed,
+      joinRequest,
+    })
   }
-  const sessionId = await sessionProfileId()
-  if (!sessionId) {
-    return json({ error: "Sign in again." }, 401)
-  }
-  const url = new URL(request.url)
-  const profileId = url.searchParams.get("profileId")
-  const code = url.searchParams.get("code")
-  try {
-    await connection()
-    if (code) {
-      const group = await readGroupByCode(code)
-      if (!group) return json({ error: "No trip uses that code." }, 404)
-      const meta = await readStoreLedgerMeta()
-      const store = { ...emptyStore(), groups: [group], joinRequests: meta.joinRequests }
-      const joinRequest = joinRequestForProfile(store, group.id, sessionId)
-      return json({ group, joinRequest })
-    }
-    if (!profileId) return json({ error: "profileId or code required." }, 400)
-    if (profileId !== sessionId) {
-      return json({ error: "Forbidden." }, 403)
-    }
-    return json({ groups: await readGroupsForProfile(profileId) })
-  } catch (error) {
-    return fail(error)
-  }
+  const profileId = params.get("profileId")
+  if (!profileId) return json({ error: "profileId or code required." }, 400)
+  if (profileId !== id) return json({ error: "Forbidden." }, 403)
+  const groups = await readGroupsForProfile(id)
+  return json({ groups: groups.map((group) => groupForViewer(group, id)) })
+})
+
+const MAX_PEOPLE = 200
+
+function readRoster(value: unknown): RosterEntry[] {
+  if (!Array.isArray(value)) return []
+  if (value.length > MAX_PEOPLE) throw new Error(`A trip can have up to ${MAX_PEOPLE} people.`)
+  return value.map((row) => {
+    if (typeof row === "string") return { name: row }
+    const entry = (row ?? {}) as { name?: unknown; profileId?: unknown }
+    return { name: text(entry.name), profileId: text(entry.profileId).trim() || null }
+  })
 }
 
-export async function POST(request: Request) {
-  if (storageMode() === "unconfigured") {
-    return json({ error: "unconfigured" }, 503)
+export const POST = route(async (request) => {
+  const { id } = await requireProfile()
+  const body = await readBody<Record<string, unknown>>(request)
+  const roster = readRoster(body.roster ?? body.memberNames)
+  if (roster.some((row) => row.profileId)) {
+    assertRosterProfileIdsAreFriends(await readContactStore(id), id, roster)
   }
-  try {
-    const sessionId = await sessionProfileId()
-    if (!sessionId) {
-      return json({ error: "Sign in again." }, 401)
-    }
-    const body = await readBody<{
-      name?: string
-      currency?: string
-      startDate?: string | null
-      endDate?: string | null
-      memberNames?: string[]
-      roster?: RosterEntry[]
-      createdByProfileId?: string
-    }>(request)
-    const roster = body.roster?.length ? body.roster : undefined
-    if (roster) {
-      const contactStore = await readStoreForContacts(sessionId)
-      assertRosterProfileIdsAreFriends(contactStore, sessionId, roster)
-    }
-    const result = await updateStore(
-      (store) => {
-      if (!profileFromId(store, sessionId)) {
-        throw new Error("Sign in again — your account is not on the ledger.")
-      }
-      return createGroup(store, {
-        name: body.name ?? "",
-        currency: body.currency,
-        startDate: body.startDate,
-        endDate: body.endDate,
-        ...(roster ? { roster } : { memberNames: body.memberNames ?? [] }),
-        createdByProfileId: sessionId,
-      })
-    },
-      { scope: { kind: "createTrip" } }
-    )
-    return json({ group: result.group })
-  } catch (error) {
-    return fail(error)
-  }
-}
+  const friendIds = roster.map((row) => row.profileId).filter((item): item is string => Boolean(item))
+  const result = await updateStore({ profileIds: [id, ...friendIds] }, (store) =>
+    createGroup(store, {
+      name: text(body.name),
+      currency: text(body.currency) || undefined,
+      startDate: text(body.startDate) || null,
+      endDate: text(body.endDate) || null,
+      roster,
+      createdByProfileId: id,
+    })
+  )
+  return json({ group: result.group })
+})

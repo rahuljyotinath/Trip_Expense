@@ -1,7 +1,9 @@
+import { MIN_PASSWORD } from "@/lib/profile-setup"
 import { hashPassword, verifyPassword } from "@/lib/auth-crypto"
 import { validateUpiId } from "@/lib/upi"
 import { nowIso, uid } from "@/lib/ids"
 import type { Profile, Store } from "@/lib/types"
+
 
 const USERNAME_RE = /^[a-zA-Z0-9._-]{2,40}$/
 
@@ -18,9 +20,10 @@ export function validateUsername(raw: string) {
 }
 
 function validatePassword(raw: string) {
-  if (raw.length < 5) {
-    throw new Error("Password must be at least 5 characters.")
+  if (raw.length < MIN_PASSWORD) {
+    throw new Error(`Password must be at least ${MIN_PASSWORD} characters.`)
   }
+  if (raw.length > 200) throw new Error("Password is too long.")
   return raw
 }
 
@@ -85,6 +88,8 @@ export function logInWithProfile(
 
 function assertProfilePassword(profile: Profile | null, password: string) {
   if (!profile || !profile.passwordHash) {
+    // Take as long as a real check, so timing does not reveal which usernames exist.
+    hashPassword(password)
     throw new Error("Unknown username or wrong password.")
   }
   if (!verifyPassword(password, profile.passwordHash)) {
@@ -105,7 +110,7 @@ function cleanOptionalContact(raw: string | undefined | null) {
 
 export function validateContactEmail(raw: string) {
   const email = raw.trim()
-  if (!email || !email.includes("@") || email.length < 5) {
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
     throw new Error("Enter a valid email address.")
   }
   if (email.length > 120) throw new Error("Email is too long.")
@@ -150,25 +155,59 @@ export function updateProfile(
   if (input.email !== undefined && !email) {
     throw new Error("Email is required.")
   }
-  if (input.phone !== undefined && !phone) {
-    throw new Error("Phone is required.")
-  }
   const upiId =
     input.upiId !== undefined
       ? validateUpiId(input.upiId)
       : current.upiId ?? null
-  const profile: Profile = { ...current, name, email, phone, upiId }
+  const sameEmail = email?.toLowerCase() === current.email?.toLowerCase()
+  const emailVerifiedAt = sameEmail ? current.emailVerifiedAt : null
+  const profile: Profile = { ...current, name, email, phone, upiId, emailVerifiedAt }
   const profiles = store.profiles.slice()
   profiles[index] = profile
   return { store: { ...store, profiles }, profile }
 }
 
-/** True until display name, email, and phone are complete. */
-export function profileNeedsSetup(
-  profile: Pick<Profile, "name" | "username" | "email" | "phone">
+export function changePassword(
+  store: Store,
+  input: { profileId: string; currentPassword: string; newPassword: string }
 ) {
-  if (profile.name.trim() === profile.username.trim()) return true
-  if (!profile.email?.trim()) return true
-  if (!profile.phone?.trim()) return true
-  return false
+  const current = store.profiles.find((item) => item.id === input.profileId)
+  if (!current) throw new Error("Profile not found.")
+  if (!verifyPassword(input.currentPassword, current.passwordHash)) {
+    throw new Error("Your current password is not right.")
+  }
+  return setPassword(store, current.id, input.newPassword)
+}
+
+/** Sets a password and signs out every device that was using the old one. */
+export function setPassword(store: Store, profileId: string, password: string) {
+  validatePassword(password)
+  return replaceProfile(store, profileId, (current) => ({
+    ...current,
+    passwordHash: hashPassword(password),
+    sessionEpoch: (current.sessionEpoch ?? 0) + 1,
+  }))
+}
+
+/** Marks the email as proven, unless it was changed after the link was sent. */
+export function confirmEmail(store: Store, profileId: string, email: string) {
+  return replaceProfile(store, profileId, (current) => {
+    if (current.email?.trim().toLowerCase() !== email.trim().toLowerCase()) {
+      throw new Error("That link was for an older email address. Send a new one.")
+    }
+    return { ...current, emailVerifiedAt: current.emailVerifiedAt ?? nowIso() }
+  })
+}
+
+function replaceProfile(store: Store, profileId: string, change: (current: Profile) => Profile) {
+  const current = store.profiles.find((item) => item.id === profileId)
+  if (!current) throw new Error("Profile not found.")
+  const profile = change(current)
+  return {
+    store: {
+      ...store,
+      profiles: store.profiles.map((item) => (item.id === profileId ? profile : item)),
+    },
+    profile,
+  }
 }

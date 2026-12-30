@@ -11,6 +11,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { signUpUser } from "@/lib/client-api"
+import { MIN_PASSWORD } from "@/lib/profile-setup"
 import { safeReturnPath } from "@/lib/navigation"
 
 export function SignupPage() {
@@ -23,7 +24,7 @@ export function SignupPage() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
-  const canSubmit = username.trim().length > 0 && password.length >= 5
+  const canSubmit = username.trim().length > 0 && password.length >= MIN_PASSWORD
   const joiningTrip = Boolean(next?.includes("/trip/") || join)
 
   async function onSubmit() {
@@ -67,8 +68,8 @@ export function SignupPage() {
           <CardTitle className="font-heading text-3xl">Create account</CardTitle>
           <CardDescription>
             {joiningTrip
-              ? "Create an account to join the trip. Next: your name, email, and phone (must match an invite if you got one)."
-              : "Account required before joining a trip. Next step: display name, email, and phone."}
+              ? "Create an account to join the trip. Next: your name and email."
+              : "Account required before joining a trip. Next: your name and email."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -98,7 +99,7 @@ export function SignupPage() {
                 if (event.key === "Enter" && canSubmit) void onSubmit()
               }}
             />
-            <p className="text-xs text-muted-foreground">At least 5 characters.</p>
+            <p className="text-xs text-muted-foreground">At least {MIN_PASSWORD} characters.</p>
           </div>
           <Button disabled={busy || !canSubmit} onClick={() => void onSubmit()} size="lg">
             Continue <ArrowRight />

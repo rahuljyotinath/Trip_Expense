@@ -1,11 +1,14 @@
 "use client"
 
 import Link from "next/link"
-import { useParams, useRouter } from "next/navigation"
+import { useRouter } from "next/navigation"
 import { useState } from "react"
+import { TripDeleteCard } from "@/components/trip/trip-delete-card"
+import { TripLoadError } from "@/components/trip/trip-load-error"
 import { Shell } from "@/components/trip/trip-shell"
 import { applyGroupPatchOptimistic } from "@/lib/group-patch-optimistic"
 import { TripAdminInvitesPanel } from "@/components/trip/trip-admin-invites-panel"
+import { useTripId } from "@/components/trip/use-trip-id"
 import { useTripLoad } from "@/components/trip/use-trip-load"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Button } from "@/components/ui/button"
@@ -17,33 +20,39 @@ import {
   CardTitle,
 } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { tripSubpageScrollPad } from "@/components/trip/trip-desk-layout"
 import { TripMobileBottomNav } from "@/components/trip/trip-mobile-nav"
+import { errorText } from "@/lib/api-error"
 import { logoutUser } from "@/lib/client-api"
 import { isTripAdmin } from "@/lib/trip-invites"
 import { cn } from "@/lib/utils"
-import type { Group, PublicProfile } from "@/lib/types"
+import { memberEntryCount } from "@/lib/operations"
+import type { Group, Member, PublicProfile } from "@/lib/types"
 import { PageLoadFallback } from "@/components/page-load-fallback"
 import { AlertCircle } from "lucide-react"
 
 export function TripSettingsPage() {
-  const params = useParams()
   const router = useRouter()
-  const rawId = params.id
-  const groupId = Array.isArray(rawId) ? rawId[0] ?? "" : String(rawId ?? "")
+  const groupId = useTripId()
   const tripPath = groupId ? `/trip/${groupId}` : "/"
 
   const {
-    health,
     profile,
     group,
+    detail,
     setGroup,
     loadError,
     loading,
-    pendingJoinRequests,
-    pendingTripInvites,
     refreshGroup,
   } = useTripLoad(groupId, `${tripPath}/settings`)
 
@@ -51,27 +60,19 @@ export function TripSettingsPage() {
   const [busy, setBusy] = useState(false)
 
   async function onLogout() {
-    await logoutUser()
-    router.replace("/login")
+    try {
+      if (await logoutUser()) router.replace("/login")
+    } catch (error) {
+      setDeskError(errorText(error))
+    }
   }
 
   if (loading) {
     return <PageLoadFallback message="Loading settings…" compact />
   }
 
-  if (loadError || !group) {
-    return (
-      <Shell health={health} profile={profile} compact>
-        <Alert variant="destructive">
-          <AlertCircle />
-          <AlertTitle>Trip not found</AlertTitle>
-          <AlertDescription>{loadError ?? "This link may be wrong or expired."}</AlertDescription>
-        </Alert>
-        <Link href="/" className="mt-4 inline-block text-sm underline underline-offset-4">
-          Back to home
-        </Link>
-      </Shell>
-    )
+  if (!group || !detail || detail.preview) {
+    return <TripLoadError profile={profile} message={loadError} />
   }
 
   function tabHref(tab: "settle" | "ledger" | "people") {
@@ -80,7 +81,7 @@ export function TripSettingsPage() {
 
   if (!profile || !isTripAdmin(group, profile.id)) {
     return (
-      <Shell health={health} profile={profile} compact onHome={() => router.push(tripPath)}>
+      <Shell profile={profile} compact onHome={() => router.push(tripPath)}>
         <Alert variant="destructive">
           <AlertCircle />
           <AlertTitle>Admins only</AlertTitle>
@@ -95,7 +96,6 @@ export function TripSettingsPage() {
 
   return (
     <Shell
-      health={health}
       profile={profile}
       compact
       onHome={() => router.push(tripPath)}
@@ -131,9 +131,7 @@ export function TripSettingsPage() {
           onGroup={setGroup}
           onError={setDeskError}
           onBusy={setBusy}
-          onRefresh={async () => {
-            await refreshGroup()
-          }}
+          onRefresh={refreshGroup}
         />
         <TripAdminsCard
           group={group}
@@ -147,15 +145,16 @@ export function TripSettingsPage() {
           group={group}
           profile={profile}
           busy={busy}
-          pendingTripInvites={pendingTripInvites}
-          pendingJoinRequests={pendingJoinRequests}
+          pendingTripInvites={detail.pendingTripInvites}
+          pendingJoinRequests={detail.pendingJoinRequests}
           onGroup={setGroup}
           onError={setDeskError}
           onBusy={setBusy}
-          onRefresh={async () => {
-            await refreshGroup()
-          }}
+          onRefresh={refreshGroup}
         />
+        {group.createdByProfileId === profile.id ? (
+          <TripDeleteCard group={group} onDeleted={() => router.replace("/")} />
+        ) : null}
       </div>
       <TripMobileBottomNav
         tripPath={tripPath}
@@ -224,6 +223,23 @@ function TripDetailsCard({
             />
           </div>
         </div>
+        <label className="flex items-center gap-2 text-sm">
+          <Checkbox
+            checked={group.joinApprovalRequired ?? false}
+            disabled={busy}
+            onCheckedChange={(checked) => {
+              applyGroupPatchOptimistic({
+                group,
+                profile,
+                body: { action: "update-group", joinApprovalRequired: checked === true },
+                onGroup,
+                onError,
+                onBusy,
+              })
+            }}
+          />
+          An admin approves everyone who joins with the link or code
+        </label>
         <Button
           disabled={busy}
           onClick={() => {
@@ -232,7 +248,6 @@ function TripDetailsCard({
               profile,
               body: {
                 action: "update-group",
-                profileId: profile.id,
                 name: name.trim(),
                 startDate: startDate.trim() || null,
                 endDate: endDate.trim() || null,
@@ -268,6 +283,8 @@ function TripRosterCard({
   onRefresh: () => Promise<void>
 }) {
   const [name, setName] = useState("")
+  const [removing, setRemoving] = useState<Member | null>(null)
+  const staysOnLedger = removing ? memberEntryCount(group, removing.id) > 0 : false
 
   return (
     <Card>
@@ -280,13 +297,27 @@ function TripRosterCard({
       <CardContent className="space-y-3">
         <ul className="space-y-1 text-sm">
           {group.members.map((member) => (
-            <li key={member.id} className="rounded border px-2 py-1">
-              {member.name}
-              {member.profileId ? (
-                <span className="text-muted-foreground"> · linked</span>
-              ) : (
-                <span className="text-muted-foreground"> · open</span>
-              )}
+            <li
+              key={member.id}
+              className="flex items-center justify-between gap-2 rounded border px-2 py-1"
+            >
+              <span>
+                {member.name}
+                <span className="text-muted-foreground">
+                  {member.profileId ? " · linked" : " · open"}
+                </span>
+              </span>
+              {member.profileId !== group.createdByProfileId && member.profileId !== profile.id ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  disabled={busy}
+                  aria-label={`Remove ${member.name}`}
+                  onClick={() => setRemoving(member)}
+                >
+                  Remove
+                </Button>
+              ) : null}
             </li>
           ))}
         </ul>
@@ -316,6 +347,44 @@ function TripRosterCard({
             Add seat
           </Button>
         </div>
+        <Dialog open={Boolean(removing)} onOpenChange={(open) => !open && setRemoving(null)}>
+          <DialogContent className="sm:max-w-md">
+            <DialogHeader>
+              <DialogTitle>Remove {removing?.name}?</DialogTitle>
+              <DialogDescription>
+                {!staysOnLedger
+                  ? "Their name comes off this trip."
+                  : removing?.profileId
+                    ? "They lose access to this trip. Their name stays, because it is on spends the others still need to settle."
+                    : "This name is on spends, so change or delete those first."}
+              </DialogDescription>
+            </DialogHeader>
+            <DialogFooter>
+              <Button variant="outline" onClick={() => setRemoving(null)}>
+                Cancel
+              </Button>
+              <Button
+                variant="destructive"
+                disabled={busy || (staysOnLedger && !removing?.profileId)}
+                onClick={() => {
+                  if (!removing) return
+                  applyGroupPatchOptimistic({
+                    group,
+                    profile,
+                    body: { action: "remove-member", memberId: removing.id },
+                    onGroup,
+                    onError,
+                    onBusy,
+                    refresh: onRefresh,
+                  })
+                  setRemoving(null)
+                }}
+              >
+                Remove
+              </Button>
+            </DialogFooter>
+          </DialogContent>
+        </Dialog>
       </CardContent>
     </Card>
   )

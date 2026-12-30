@@ -1,5 +1,5 @@
 import { findProfileByUsername, normalizeUsername } from "@/lib/auth-ops"
-import { normalizeInviteEmail, normalizeInvitePhone } from "@/lib/trip-invites"
+import { normalizeInviteEmail } from "@/lib/trip-invites"
 import type { Contact, ContactSource, Profile, PublicProfile, Store } from "@/lib/types"
 import { publicProfile } from "@/lib/types"
 import { nowIso, uid } from "@/lib/ids"
@@ -21,12 +21,11 @@ export function findProfileForContactSearch(store: Store, rawQuery: string): Pro
   }
   const email = normalizeInviteEmail(query)
   if (email && query.includes("@")) {
-    return store.profiles.find((item) => normalizeInviteEmail(item.email) === email) ?? null
-  }
-  const phone = normalizeInvitePhone(query)
-  if (phone) {
+    // An unverified email could belong to anyone, so it never identifies a person.
     return (
-      store.profiles.find((item) => normalizeInvitePhone(item.phone) === phone) ?? null
+      store.profiles.find(
+        (item) => item.emailVerifiedAt && normalizeInviteEmail(item.email) === email
+      ) ?? null
     )
   }
   const asUser = normalizeUsername(query)

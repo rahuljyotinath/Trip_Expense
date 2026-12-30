@@ -57,7 +57,7 @@ test("new trips require join approval and code request flow", () => {
   )
 })
 
-test("send and list pending invite", () => {
+test("an invite lets in only the person who proved the email is theirs", () => {
   const { store, profile } = createProfile(emptyStore(), "Admin")
   const { store: s1, group } = createGroup(store, {
     name: "Goa",
@@ -79,12 +79,14 @@ test("send and list pending invite", () => {
   }
   const pending = pendingInvitesForProfile(storeWithFriend, publicProfile(friend))
   assert.equal(pending.length, 1)
-  const { store: s3 } = acceptTripInvite(storeWithFriend, {
-    inviteId: pending[0]!.id,
-    profileId: friend.id,
-  })
-  const approved = s3.joinRequests?.find(
-    (item) => item.groupId === group.id && item.profileId === friend.id
-  )
-  assert.equal(approved?.status, "approved")
+  const input = { inviteId: pending[0]!.id, profileId: friend.id }
+  assert.equal(acceptTripInvite(storeWithFriend, input).joinRequest.status, "pending")
+
+  const confirmed = {
+    ...storeWithFriend,
+    profiles: storeWithFriend.profiles.map((item) =>
+      item.id === friend.id ? { ...item, emailVerifiedAt: "2026-01-01" } : item
+    ),
+  }
+  assert.equal(acceptTripInvite(confirmed, input).joinRequest.status, "approved")
 })

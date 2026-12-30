@@ -1,69 +1,19 @@
 "use client"
 
 import Link from "next/link"
-import { BrandMark } from "@/components/brand-mark"
 import { ProfileLink } from "@/components/profile/profile-link"
-import { useEffect, useMemo, useRef, useState, type DragEvent } from "react"
+import { useEffect, useState } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
-import {
-  AlertCircle,
-  Banknote,
-  Check,
-  ChevronLeft,
-  ChevronDown,
-  Compass,
-  Download,
-  KeyRound,
-  Link2,
-  Sparkles,
-  Upload,
-  Users,
-  GripVertical,
-  Pencil,
-  Plus,
-  Receipt,
-  RotateCcw,
-  Trash2,
-} from "lucide-react"
+import { AlertCircle, Compass, KeyRound, Sparkles, Users, Plus } from "lucide-react"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
-import {
-  Card,
-  CardContent,
-  CardDescription,
-  CardHeader,
-  CardTitle,
-} from "@/components/ui/card"
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card"
 import { Checkbox } from "@/components/ui/checkbox"
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogFooter,
-  DialogHeader,
-  DialogTitle,
-} from "@/components/ui/dialog"
 import { Input } from "@/components/ui/input"
 import { Label } from "@/components/ui/label"
 import { Separator } from "@/components/ui/separator"
-import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
-import { formatTripDates } from "@/components/trip/trip-format"
 import {
-  TripPageChrome,
-  type TripTabId,
-} from "@/components/trip/trip-page-chrome"
-import {
-  LedgerExpenseHeadline,
-  LedgerPaidBackHeadline,
-  SettlePaidBackLine,
-} from "@/components/trip/ledger-transaction-rows"
-import { tripTabPanelClass } from "@/components/trip/trip-desk-layout"
-import { Textarea } from "@/components/ui/textarea"
-import {
-  claimSeat,
-  commitGroupPatch,
-  drainGroupOutbox,
   fetchGroupByCode,
   fetchPendingTripInvites,
   respondTripInvite,
@@ -73,51 +23,23 @@ import {
   previewProfileForContactQuery,
   type Friend,
   fetchMyGroups,
-  persistGroupSnapshots,
   loadHealth,
   logoutUser,
   fetchSessionProfile,
   openTrip,
-  outboxPendingCount,
-  subscribeOutbox,
-  clearSavedProfile,
-  syncProfileToLocalStore,
+  startOfflineOutboxSync,
   type Health,
 } from "@/lib/client-api"
-import { usernameForMemberProfile } from "@/lib/linked-trip-profiles"
-import type { LinkedTripProfile } from "@/lib/types"
-import {
-  expenseRowMetaParts,
-  expenseViewerSecondAmount,
-  ledgerDayItems,
-  ledgerDaysForViewer,
-  ledgerPersonalExpensesForViewer,
-  paymentViewerTone,
-} from "@/lib/ledger-display"
-import { todayIsoDate } from "@/lib/ids"
-import { formatMoney, parseAmount } from "@/lib/money"
-import { suggestedMember } from "@/lib/operations"
-import { isTripAdmin } from "@/lib/trip-invites"
-import { settlementBalances, simplifyDebts } from "@/lib/settle"
 import { parseJoinInput } from "@/lib/join"
-import { tripStats } from "@/lib/stats"
-import { downloadTripCsvFile, parseTripCsv } from "@/lib/trip-csv"
-import { profileNeedsSetup } from "@/lib/auth-ops"
-import { applyGroupPatchOptimistic } from "@/lib/group-patch-optimistic"
-import type { Group, JoinRequest, PublicProfile } from "@/lib/types"
+import { errorText } from "@/lib/api-error"
+import { profileNeedsSetup } from "@/lib/profile-setup"
+import { tripJoinPath } from "@/lib/trip-invite-url"
+import type { Group, PublicProfile } from "@/lib/types"
 import { Shell } from "@/components/trip/trip-shell"
 
-export { formatTripDates } from "@/components/trip/trip-format"
-export { applyGroupPatchOptimistic } from "@/lib/group-patch-optimistic"
-export { Shell } from "@/components/trip/trip-shell"
-export { TripDesk } from "@/components/trip/trip-desk"
 
 type Screen = "boot" | "home" | "create" | "join"
 type CreateKind = "trip" | "group"
-
-function errorText(error: unknown) {
-  return error instanceof Error ? error.message : "That failed."
-}
 
 export function WaybillApp() {
   const router = useRouter()
@@ -129,6 +51,7 @@ export function WaybillApp() {
   const [health, setHealth] = useState<Health | null>(null)
   const [profile, setProfile] = useState<PublicProfile | null>(null)
   const [groups, setGroups] = useState<Group[] | null>(null)
+  const [fromCache, setFromCache] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
 
@@ -139,8 +62,6 @@ export function WaybillApp() {
   const [people, setPeople] = useState<string[]>([])
   const [personDraft, setPersonDraft] = useState("")
   const [code, setCode] = useState(joinFromUrl)
-  const [joinGroup, setJoinGroup] = useState<Group | null>(null)
-  const [joinRequest, setJoinRequest] = useState<JoinRequest | null>(null)
   const [pendingInvites, setPendingInvites] = useState<
     Awaited<ReturnType<typeof fetchPendingTripInvites>>
   >([])
@@ -148,85 +69,60 @@ export function WaybillApp() {
   const [selectedFriendIds, setSelectedFriendIds] = useState<string[]>([])
   const [createKind, setCreateKind] = useState<CreateKind>("trip")
 
-  async function refreshGroups(nextProfile: PublicProfile) {
-    const list = await fetchMyGroups(nextProfile.id)
-    persistGroupSnapshots(list)
-    setGroups(list)
-    return list
-  }
-
   useEffect(() => {
     let cancelled = false
+    startOfflineOutboxSync()
     ;(async () => {
       try {
-        setError(null)
-        const [nextHealth, session] = await Promise.all([
-          loadHealth(),
-          fetchSessionProfile(),
-        ])
+        void loadHealth().then((next) => {
+          if (!cancelled) setHealth(next)
+        })
+        const session = await fetchSessionProfile()
         if (cancelled) return
-        setHealth(nextHealth)
         if (tripFromUrl) {
           router.replace(`/trip/${encodeURIComponent(tripFromUrl)}`)
           return
         }
+        if (!session?.username) {
+          router.replace(
+            joinFromUrl
+              ? `/login?join=${encodeURIComponent(joinFromUrl)}&next=${encodeURIComponent(`/?join=${encodeURIComponent(joinFromUrl)}`)}`
+              : "/login"
+          )
+          return
+        }
         if (joinFromUrl) {
-          if (!session?.id) {
-            router.replace(
-              `/login?join=${encodeURIComponent(joinFromUrl)}&next=${encodeURIComponent(`/?join=${encodeURIComponent(joinFromUrl)}`)}`
-            )
-            return
-          }
           try {
-            const invited = await fetchGroupByCode(joinFromUrl)
-            router.replace(
-              `/trip/${invited.group.id}?join=${encodeURIComponent(joinFromUrl)}`
-            )
-          } catch {
-            setCode(joinFromUrl)
+            const { group } = await fetchGroupByCode(joinFromUrl)
+            if (!cancelled) router.replace(tripJoinPath(group.id, joinFromUrl))
+          } catch (err) {
+            if (cancelled) return
+            setProfile(session)
+            setError(errorText(err))
             setScreen("join")
           }
           return
         }
-        if (!session?.id || !session?.username) {
-          clearSavedProfile()
-          router.replace("/login")
-          return
-        }
-        if (cancelled) return
         if (profileNeedsSetup(session)) {
           router.replace("/profile/setup")
           return
         }
         setProfile(session)
-        syncProfileToLocalStore(session)
         setScreen("home")
-        try {
-          const [list, invites, contacts] = await Promise.all([
-            fetchMyGroups(session.id),
-            fetchPendingTripInvites().catch(() => [] as Awaited<
-              ReturnType<typeof fetchPendingTripInvites>
-            >),
-            fetchFriends().catch(() => [] as Friend[]),
-          ])
-          if (cancelled) return
-          persistGroupSnapshots(list)
-          setGroups(list)
-          setPendingInvites(invites)
-          setFriends(contacts)
-        } catch (err) {
-          if (!cancelled) {
-            setGroups([])
-            setPendingInvites([])
-            setFriends([])
-            setError(errorText(err))
-          }
-        }
+        const [trips, invites, contacts] = await Promise.all([
+          fetchMyGroups(session.id),
+          fetchPendingTripInvites().catch(() => []),
+          fetchFriends().catch(() => []),
+        ])
+        if (cancelled) return
+        setGroups(trips.groups)
+        setFromCache(trips.fromCache)
+        setPendingInvites(invites)
+        setFriends(contacts)
       } catch (err) {
-        if (!cancelled) {
-          setError(errorText(err))
-          router.replace("/login")
-        }
+        if (cancelled) return
+        setGroups([])
+        setError(errorText(err))
       }
     })()
     return () => {
@@ -238,10 +134,7 @@ export function WaybillApp() {
     setBusy(true)
     setError(null)
     try {
-      await logoutUser()
-      setProfile(null)
-      setGroups(null)
-      router.replace("/login")
+      if (await logoutUser()) router.replace("/login")
     } catch (err) {
       setError(errorText(err))
     } finally {
@@ -295,13 +188,10 @@ export function WaybillApp() {
       const next = await openTrip({
         name: tripName,
         roster,
-        createdByProfileId: profile.id,
         currency,
         startDate: tripStartDate.trim() || null,
         endDate: tripEndDate.trim() || null,
       })
-      setPersonDraft("")
-      await refreshGroups(profile)
       router.push(`/trip/${next.id}`)
       setTripName("")
       setTripStartDate("")
@@ -316,34 +206,15 @@ export function WaybillApp() {
     }
   }
 
-  async function onLookupCode() {
+  async function onFindTrip() {
     setBusy(true)
     setError(null)
     try {
-      const lookup = await fetchGroupByCode(parseJoinInput(code))
-      setJoinGroup(lookup.group)
-      setJoinRequest(lookup.joinRequest)
-    } catch (err) {
-      setJoinGroup(null)
-      setJoinRequest(null)
-      setError(errorText(err))
-    } finally {
-      setBusy(false)
-    }
-  }
-
-  async function onClaim(memberId: string) {
-    if (!profile || !joinGroup) return
-    setBusy(true)
-    setError(null)
-    try {
-      const next = await claimSeat(joinGroup.id, memberId, profile.id)
-      setJoinGroup(null)
-      await refreshGroups(profile)
-      router.push(`/trip/${next.id}`)
+      const joinCode = parseJoinInput(code)
+      const { group } = await fetchGroupByCode(joinCode)
+      router.push(tripJoinPath(group.id, joinCode))
     } catch (err) {
       setError(errorText(err))
-    } finally {
       setBusy(false)
     }
   }
@@ -380,6 +251,7 @@ export function WaybillApp() {
         <Home
           profile={profile}
           groups={groups}
+          fromCache={fromCache}
           busy={busy}
           pendingInvites={pendingInvites}
           friends={friends}
@@ -410,15 +282,8 @@ export function WaybillApp() {
             setBusy(true)
             setError(null)
             try {
-              const group = await respondTripInvite("accept", inviteId)
-              setPendingInvites(await fetchPendingTripInvites())
-              if (group) {
-                const lookup = await fetchGroupByCode(group.code)
-                setJoinGroup(lookup.group)
-                setJoinRequest(lookup.joinRequest)
-                setCode(group.code)
-                setScreen("join")
-              }
+              const { group } = await respondTripInvite("accept", inviteId)
+              if (group) router.push(`/trip/${group.id}`)
             } catch (err) {
               setError(errorText(err))
             } finally {
@@ -454,8 +319,6 @@ export function WaybillApp() {
           }}
           onJoin={() => {
             setError(null)
-            setJoinGroup(null)
-            setJoinRequest(null)
             setScreen("join")
           }}
           onOpen={openExisting}
@@ -505,44 +368,10 @@ export function WaybillApp() {
 
       {screen === "join" && profile ? (
         <JoinTrip
-          profile={profile}
           code={code}
-          group={joinGroup}
-          joinRequest={joinRequest}
           busy={busy}
           onCode={setCode}
-          onLookup={onLookupCode}
-          onRequestJoin={() => {
-            if (!joinGroup) return
-            setBusy(true)
-            setError(null)
-            commitGroupPatch(
-              joinGroup,
-              {
-                action: "request-join",
-                code: parseJoinInput(code),
-                profileId: profile.id,
-              },
-              {
-                onApplied: async (next) => {
-                  setJoinGroup(next)
-                  try {
-                    const lookup = await fetchGroupByCode(parseJoinInput(code))
-                    setJoinRequest(lookup.joinRequest)
-                  } catch {
-                    /* keep optimistic */
-                  }
-                  setBusy(false)
-                },
-                onError: (message) => {
-                  setError(message)
-                  setBusy(false)
-                },
-              },
-              profile
-            )
-          }}
-          onClaim={onClaim}
+          onFind={() => void onFindTrip()}
           onBack={() => setScreen("home")}
         />
       ) : null}
@@ -575,6 +404,7 @@ function BootLoader() {
 function Home({
   profile,
   groups,
+  fromCache,
   busy,
   pendingInvites,
   friends,
@@ -589,6 +419,7 @@ function Home({
 }: {
   profile: PublicProfile
   groups: Group[] | null
+  fromCache: boolean
   busy: boolean
   pendingInvites: Awaited<ReturnType<typeof fetchPendingTripInvites>>
   friends: Friend[]
@@ -607,10 +438,7 @@ function Home({
   >(null)
   useEffect(() => {
     const q = contactQuery.trim()
-    if (!q) {
-      setContactPreview(null)
-      return
-    }
+    if (!q) return
     const timer = window.setTimeout(() => {
       void previewProfileForContactQuery(q)
         .then(setContactPreview)
@@ -625,7 +453,7 @@ function Home({
           <CardHeader>
             <CardTitle>Trip invites</CardTitle>
             <CardDescription>
-              You were invited by email or phone. Accept to claim a seat on the roster.
+              Accept to open the trip and pick your name.
             </CardDescription>
           </CardHeader>
           <CardContent className="space-y-2">
@@ -714,7 +542,7 @@ function Home({
               Add friend
             </Button>
           </div>
-          {contactPreview?.username ? (
+          {contactQuery.trim() && contactPreview?.username ? (
             <p className="text-sm">
               Found{" "}
               <ProfileLink username={contactPreview.username}>
@@ -761,6 +589,11 @@ function Home({
         </CardContent>
       </Card>
       <Separator />
+      {fromCache ? (
+        <p className="text-sm text-muted-foreground" role="status">
+          Tripzy is out of reach. These are the trips saved on this device.
+        </p>
+      ) : null}
       {groups === null ? (
         <div className="flex flex-col items-center gap-3 py-10">
           <div className="ledger-loader" aria-hidden>
@@ -787,7 +620,7 @@ function Home({
               </p>
               <p className="mt-3 flex items-center gap-1.5 text-sm text-muted-foreground">
                 <Users className="size-3.5 opacity-70" />
-                {item.members.length} people · {item.expenses.length} spends
+                {item.members.length} people · {item.expenses.filter((row) => !row.voidedAt).length} spends
               </p>
             </button>
           ))}
@@ -1067,130 +900,48 @@ function CreateTrip({
 }
 
 function JoinTrip({
-  profile,
   code,
-  group,
-  joinRequest,
   busy,
   onCode,
-  onLookup,
-  onRequestJoin,
-  onClaim,
+  onFind,
   onBack,
 }: {
-  profile: PublicProfile
   code: string
-  group: Group | null
-  joinRequest: JoinRequest | null
   busy: boolean
   onCode: (value: string) => void
-  onLookup: () => void
-  onRequestJoin: () => void
-  onClaim: (memberId: string) => void
+  onFind: () => void
   onBack: () => void
 }) {
-  const suggestion = group ? suggestedMember(group, profile.name) : null
-  const alreadySeated =
-    group?.members.some((member) => member.profileId === profile.id) ?? false
-  const needsApproval = Boolean(group?.joinApprovalRequired)
-  const canClaim =
-    group &&
-    !alreadySeated &&
-    (!needsApproval || joinRequest?.status === "approved")
-  const showRequest =
-    group &&
-    !alreadySeated &&
-    needsApproval &&
-    (!joinRequest || joinRequest.status === "rejected")
-
   return (
     <Card className="max-w-xl">
       <CardHeader>
         <CardTitle className="font-heading text-3xl">Join a trip</CardTitle>
         <CardDescription>
-          Enter the join code from the trip header (six letters). Then claim the
-          nickname that is you on the roster.
+          Enter the six-letter join code, or paste the invite link.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">
-        <div className="flex gap-2">
+        <form
+          className="flex gap-2"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (!busy && code.trim().length >= 4) onFind()
+          }}
+        >
           <Input
+            aria-label="Join code or invite link"
             value={code}
             placeholder="ABCDEF"
-            className="font-mono uppercase tracking-widest"
+            className="font-mono tracking-widest"
             autoComplete="off"
+            autoCapitalize="characters"
             spellCheck={false}
-            maxLength={32}
             onChange={(event) => onCode(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") onLookup()
-            }}
           />
-          <Button disabled={busy || code.trim().length < 4} onClick={onLookup}>
+          <Button type="submit" disabled={busy || code.trim().length < 4}>
             Find
           </Button>
-        </div>
-        {group ? (
-          <div className="space-y-3">
-            <div>
-              <p className="font-heading text-2xl">{group.name}</p>
-              {alreadySeated ? (
-                <p className="text-sm text-muted-foreground">
-                  You already have a seat on this trip.
-                </p>
-              ) : joinRequest?.status === "pending" ? (
-                <p className="text-sm text-muted-foreground">
-                  Waiting for the trip admin to approve your join request.
-                </p>
-              ) : joinRequest?.status === "rejected" ? (
-                <p className="text-sm text-stamp">
-                  Your join request was declined. You can request again.
-                </p>
-              ) : needsApproval && joinRequest?.status !== "approved" ? (
-                <p className="text-sm text-muted-foreground">
-                  This trip requires admin approval before you claim a nickname.
-                </p>
-              ) : (
-                <p className="text-sm text-muted-foreground">
-                  Claim one open nickname. Occupied seats stay taken.
-                </p>
-              )}
-            </div>
-            {showRequest ? (
-              <Button disabled={busy} onClick={onRequestJoin}>
-                Request to join
-              </Button>
-            ) : null}
-            {canClaim ? (
-            <div className="space-y-2">
-              {group.members.map((member) => {
-                const taken = Boolean(member.profileId)
-                const mine = member.profileId === profile.id
-                const suggested = suggestion?.id === member.id
-                return (
-                  <button
-                    key={member.id}
-                    type="button"
-                    disabled={busy || (taken && !mine)}
-                    onClick={() => onClaim(member.id)}
-                    className="flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left disabled:opacity-50"
-                  >
-                    <span>
-                      {member.name}
-                      {suggested ? (
-                        <span className="ml-2 text-xs text-moss">looks like you</span>
-                      ) : null}
-                    </span>
-                    <Badge variant={mine ? "default" : taken ? "secondary" : "outline"}>
-                      {mine ? "you" : taken ? "taken" : "open"}
-                    </Badge>
-                  </button>
-                )
-              })}
-            </div>
-            ) : null}
-          </div>
-        ) : null}
+        </form>
         <Button variant="ghost" onClick={onBack}>
           Back
         </Button>
@@ -1198,4 +949,3 @@ function JoinTrip({
     </Card>
   )
 }
-

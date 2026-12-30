@@ -1,143 +1,80 @@
-import {
-  emptyStore,
-  normalizeStore,
-  publicProfile,
-  type Group,
-  type JoinRequest,
-  type PublicProfile,
-  type PublicProfileView,
-  type LinkedTripProfile,
-  type TripInvite,
-  type SplitMode,
-  type StorageMode,
-  type Store,
-} from "@/lib/types"
-import { logIn, signUp, updateProfile } from "@/lib/auth-ops"
-import {
-  addExpense,
-  addMember,
-  addPayment,
-  claimMemberWithJoinApproval,
-  approveJoinRequest,
-  rejectJoinRequest,
-  requestJoin,
-  revokeTripInvite,
-  sendTripInvite,
-  setTripAdmin,
-  importTripCsv,
-  setMemberCover,
-  createGroup,
-  deleteExpense,
-  groupByCode,
-  groupsForProfile,
-  updateExpense,
-  updateGroup,
-  reorderLedgerDay,
-  voidExpense,
-  voidPayment,
-} from "@/lib/operations"
-import { linkedProfilesForGroup } from "@/lib/linked-trip-profiles"
-import {
-  joinRequestForProfile,
-  pendingInvitesForProfile,
-} from "@/lib/trip-invites"
-import {
-  assertRosterProfileIdsAreFriends,
-  findProfileForContactSearch,
-} from "@/lib/trip-contacts"
-import { publicProfileView } from "@/lib/types"
-import { nowIso } from "@/lib/ids"
+import { ApiError, errorText, isNetworkError, isServerTrouble, NetworkError } from "@/lib/api-error"
+import { groupChange } from "@/lib/group-changes"
+import { nowIso, uid } from "@/lib/ids"
 import {
   browserOutbox,
-  isNetworkError,
-  isRetryableSyncError,
   withClientPatchIds,
-  type OutboxOp,
+  type DrainResult,
+  type PauseReason,
+  type RefusedOp,
 } from "@/lib/offline-outbox"
 import {
   ensureProfileForPatch,
   preparePatchStore,
-  resolvePatchActor,
   storeWithTrip,
   upsertProfileInStore,
 } from "@/lib/store-session"
-
-export { isNetworkError, isRetryableSyncError } from "@/lib/offline-outbox"
-
-const JOIN_CREATE_OFFLINE = "Connect to the internet to join or create a trip."
+import {
+  emptyStore,
+  normalizeStore,
+  type Group,
+  type JoinRequest,
+  type LinkedTripProfile,
+  type PublicProfile,
+  type PublicProfileView,
+  type StorageMode,
+  type Store,
+  type TripInvite,
+} from "@/lib/types"
 
 const PROFILE_KEY = "waybill.profile"
 const LOCAL_STORE_KEY = "waybill.store"
+/** Whose trips are cached on this device. */
+const OWNER_KEY = "waybill.owner"
 
-export type Health = {
-  mode: StorageMode
-  warning: string | null
-  /** Transient reachability failure (not a storage config issue). */
-  notice?: string | null
-  connected: boolean
-  error?: string | null
-  ledgerVersion?: number | null
-  ledgerDataBytes?: number | null
-  profileCount?: number | null
-  tripCount?: number | null
-  expenseCount?: number | null
-  paymentCount?: number | null
-  sessionReady?: boolean
-}
+const REQUEST_TIMEOUT_MS = 25_000
 
-const HEALTH_CACHE_MS = 5 * 60_000
-const HEALTH_PERSIST_MS = 30 * 60_000
-const HEALTH_PERSIST_KEY = "waybill.health"
-const HEALTH_REQUEST_TIMEOUT_MS = 12_000
-
-let mode: StorageMode = "local"
-let healthCache: { health: Health; at: number } | null = null
-let healthInFlight: Promise<Health> | null = null
-
-function readPersistedHealth(): Health | null {
-  if (typeof window === "undefined") return null
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const controller = new AbortController()
+  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
   try {
-    const raw = window.sessionStorage.getItem(HEALTH_PERSIST_KEY)
-    if (!raw) return null
-    const parsed = JSON.parse(raw) as { health: Health; at: number }
-    if (Date.now() - parsed.at > HEALTH_PERSIST_MS) return null
-    return parsed.health
-  } catch {
-    return null
+    const response = await fetch(url, {
+      credentials: "include",
+      ...init,
+      signal: controller.signal,
+      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    })
+    const data = (await response.json().catch(() => null)) as
+      | (T & { error?: string; code?: string })
+      | null
+    if (!response.ok) {
+      throw new ApiError(
+        data?.error || "Tripzy is having trouble right now. Please try again.",
+        response.status,
+        data?.code
+      )
+    }
+    // A captive portal or proxy can answer 200 with a web page.
+    if (!data) throw new NetworkError()
+    return data
+  } catch (error) {
+    if (error instanceof ApiError || error instanceof NetworkError) throw error
+    throw new NetworkError()
+  } finally {
+    clearTimeout(timeout)
   }
 }
 
-function persistHealthSnapshot(health: Health) {
-  if (typeof window === "undefined") return
-  try {
-    window.sessionStorage.setItem(
-      HEALTH_PERSIST_KEY,
-      JSON.stringify({ health: { ...health, notice: null }, at: Date.now() })
-    )
-  } catch {
-    /* quota / private mode */
-  }
+function send<T>(method: "POST" | "PATCH" | "DELETE", url: string, body: unknown = {}) {
+  return request<T>(url, { method, body: JSON.stringify(body) })
 }
 
-function hydrateHealthCacheFromSession() {
-  if (healthCache) return
-  const persisted = readPersistedHealth()
-  if (!persisted) return
-  healthCache = { health: persisted, at: Date.now() }
-  mode = persisted.mode
-}
-
-function syncModeFromPersistedHealth() {
-  if (mode !== "local") return
-  hydrateHealthCacheFromSession()
-}
+// ---- What this device remembers
 
 function readLocalStore(): Store {
   if (typeof window === "undefined") return emptyStore()
   try {
-    const raw = window.localStorage.getItem(LOCAL_STORE_KEY)
-    if (!raw) return emptyStore()
-    const parsed = JSON.parse(raw) as Partial<Store>
+    const parsed = JSON.parse(window.localStorage.getItem(LOCAL_STORE_KEY) ?? "{}") as Partial<Store>
     return normalizeStore({
       profiles: Array.isArray(parsed.profiles) ? parsed.profiles : [],
       groups: Array.isArray(parsed.groups) ? parsed.groups : [],
@@ -148,101 +85,38 @@ function readLocalStore(): Store {
 }
 
 function writeLocalStore(store: Store) {
-  window.localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify(store))
+  if (typeof window === "undefined") return
+  try {
+    window.localStorage.setItem(LOCAL_STORE_KEY, JSON.stringify(store))
+  } catch {
+    /* quota / private mode */
+  }
 }
 
 const memoryGroupById = new Map<string, Group>()
 
+function forgetTrips() {
+  memoryGroupById.clear()
+  writeLocalStore(emptyStore())
+}
+
 export function cachedGroupById(id: string): Group | null {
   if (typeof window === "undefined" || !id.trim()) return null
-  const fromMemory = memoryGroupById.get(id)
-  if (fromMemory) return fromMemory
-  return readLocalStore().groups.find((item) => item.id === id) ?? null
+  return (
+    memoryGroupById.get(id) ?? readLocalStore().groups.find((item) => item.id === id) ?? null
+  )
 }
 
 export function persistGroupSnapshot(group: Group) {
   if (typeof window === "undefined") return
   memoryGroupById.set(group.id, group)
-  try {
-    writeLocalStore(storeWithTrip(readLocalStore(), group))
-  } catch {
-    /* quota / private mode */
-  }
+  writeLocalStore(storeWithTrip(readLocalStore(), group))
 }
 
-export function persistGroupSnapshots(groups: Group[]) {
-  if (typeof window === "undefined" || groups.length === 0) return
-  try {
-    let store = readLocalStore()
-    for (const group of groups) {
-      memoryGroupById.set(group.id, group)
-      store = storeWithTrip(store, group)
-    }
-    writeLocalStore(store)
-  } catch {
-    /* quota / private mode */
-  }
-}
-
-function applyPendingOutbox(group: Group): Group {
-  let next = group
-  for (const op of browserOutbox().list().filter((item) => item.groupId === group.id)) {
-    try {
-      next = previewGroupPatch(next, op.body)
-    } catch {
-      /* skip a body that no longer applies */
-    }
-  }
-  return next
-}
-
-function requireNetworkForInvite() {
-  if (typeof navigator !== "undefined" && navigator.onLine === false) {
-    throw new Error(JOIN_CREATE_OFFLINE)
-  }
-}
-
-function inviteNetworkError(error: unknown): never {
-  if (isNetworkError(error)) throw new Error(JOIN_CREATE_OFFLINE)
-  throw error
-}
-
-const REQUEST_TIMEOUT_MS = 25_000
-
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
-  const parentSignal = init?.signal
-  const onParentAbort = () => controller.abort()
-  if (parentSignal) {
-    if (parentSignal.aborted) controller.abort()
-    else parentSignal.addEventListener("abort", onParentAbort, { once: true })
-  }
-  try {
-    const response = await fetch(url, {
-      credentials: "include",
-      ...init,
-      signal: controller.signal,
-      headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
-    })
-    const data = (await response.json().catch(() => ({}))) as T & { error?: string }
-    if (response.status === 503 || data.error === "unconfigured") {
-      mode = "unconfigured"
-      throw new Error("unconfigured")
-    }
-    if (!response.ok) {
-      throw new Error(data.error || "Request failed.")
-    }
-    return data
-  } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") {
-      throw new Error("Request timed out. Check your connection and try again.")
-    }
-    throw error
-  } finally {
-    clearTimeout(timeout)
-    if (parentSignal) parentSignal.removeEventListener("abort", onParentAbort)
-  }
+function dropGroupSnapshot(id: string) {
+  memoryGroupById.delete(id)
+  const store = readLocalStore()
+  writeLocalStore({ ...store, groups: store.groups.filter((item) => item.id !== id) })
 }
 
 export function loadSavedProfile(): PublicProfile | null {
@@ -255,69 +129,70 @@ export function loadSavedProfile(): PublicProfile | null {
   }
 }
 
-export function syncProfileToLocalStore(profile: PublicProfile) {
-  if (typeof window === "undefined") return
+function saveProfile(profile: PublicProfile) {
+  try {
+    if (window.localStorage.getItem(OWNER_KEY) !== profile.id) forgetTrips()
+    window.localStorage.setItem(OWNER_KEY, profile.id)
+    window.localStorage.setItem(PROFILE_KEY, JSON.stringify(profile))
+  } catch {
+    /* quota / private mode */
+  }
   writeLocalStore(upsertProfileInStore(readLocalStore(), profile))
 }
 
-export function saveProfile(profile: PublicProfile) {
-  window.localStorage.setItem(PROFILE_KEY, JSON.stringify(profile))
-  syncProfileToLocalStore(profile)
-}
-
-export function clearSavedProfile() {
+function clearSavedProfile() {
   window.localStorage.removeItem(PROFILE_KEY)
 }
 
+// ---- Account
+
+/** The signed-in person. When the server is out of reach, whoever was last signed in here. */
 export async function fetchSessionProfile() {
-  syncModeFromPersistedHealth()
-  if (mode === "unconfigured") {
-    return loadSavedProfile()
-  }
   try {
-    const data = await request<{ profile: PublicProfile | null }>("/api/auth/session")
-    if (data.profile) saveProfile(data.profile)
-    return data.profile
+    const { profile } = await request<{ profile: PublicProfile | null }>("/api/auth/session")
+    if (profile) saveProfile(profile)
+    else clearSavedProfile()
+    return profile
   } catch (error) {
-    if (isNetworkError(error)) return loadSavedProfile()
-    return null
+    if (isServerTrouble(error)) return loadSavedProfile()
+    throw error
   }
 }
 
-export async function signUpUser(input: {
-  username: string
-  password: string
-  name?: string
-}) {
-  if (mode === "unconfigured") {
-    const result = signUp(readLocalStore(), input)
-    writeLocalStore(result.store)
-    const pub = publicProfile(result.profile)
-    saveProfile(pub)
-    return pub
-  }
-  const data = await request<{ profile: PublicProfile }>("/api/auth/signup", {
-    method: "POST",
-    body: JSON.stringify(input),
-  })
-  saveProfile(data.profile)
-  return data.profile
+async function signInWith(path: string, body: unknown) {
+  const { profile } = await send<{ profile: PublicProfile }>("POST", path, body)
+  saveProfile(profile)
+  setPause(null)
+  void drainGroupOutbox()
+  return profile
 }
 
-export async function logInUser(input: { username: string; password: string }) {
-  syncModeFromPersistedHealth()
-  if (mode === "unconfigured") {
-    const result = logIn(readLocalStore(), input)
-    const pub = publicProfile(result.profile)
-    saveProfile(pub)
-    return pub
-  }
-  const data = await request<{ profile: PublicProfile }>("/api/auth/login", {
-    method: "POST",
-    body: JSON.stringify(input),
-  })
-  saveProfile(data.profile)
-  return data.profile
+export function signUpUser(input: { username: string; password: string; name?: string }) {
+  return signInWith("/api/auth/signup", input)
+}
+
+export function logInUser(input: { username: string; password: string }) {
+  return signInWith("/api/auth/login", input)
+}
+
+export function resetPassword(input: { token: string; password: string }) {
+  return signInWith("/api/auth/reset-password", input)
+}
+
+export function changePassword(input: { currentPassword: string; newPassword: string }) {
+  return signInWith("/api/auth/change-password", input)
+}
+
+export async function requestPasswordReset(identifier: string) {
+  await send("POST", "/api/auth/forgot-password", { identifier })
+}
+
+export async function sendEmailVerification() {
+  await send("POST", "/api/auth/verify-email")
+}
+
+export async function confirmEmail(token: string) {
+  await send("POST", "/api/auth/verify-email", { token })
 }
 
 export async function updateProfileUser(input: {
@@ -326,234 +201,85 @@ export async function updateProfileUser(input: {
   phone?: string | null
   upiId?: string | null
 }) {
-  const saved = loadSavedProfile()
-  if (mode === "unconfigured") {
-    if (!saved?.id) throw new Error("Sign in again.")
-    const result = updateProfile(readLocalStore(), {
-      profileId: saved.id,
-      ...input,
-    })
-    writeLocalStore(result.store)
-    const pub = publicProfile(result.profile)
-    saveProfile(pub)
-    return pub
-  }
-  const data = await request<{ profile: PublicProfile }>("/api/profile", {
-    method: "PATCH",
-    body: JSON.stringify(input),
-  })
-  saveProfile(data.profile)
-  return data.profile
-}
-
-export async function logoutUser() {
-  clearSavedProfile()
-  if (typeof window !== "undefined") {
-    writeLocalStore(emptyStore())
-    browserOutbox().clear()
-  }
-  if (mode !== "unconfigured") {
-    try {
-      await request<{ ok: boolean }>("/api/auth/logout", { method: "POST" })
-    } catch {
-      /* ignore */
-    }
-  }
-}
-
-function healthReachabilityNotice(): Health {
-  const notice =
-    "Could not reach the server ledger (timed out). Retry or check connection."
-  const stale = healthCache?.health ?? readPersistedHealth()
-  if (stale && stale.mode !== "unconfigured") {
-    mode = stale.mode
-    return { ...stale, notice: null }
-  }
-  mode = "unconfigured"
-  return {
-    mode: "unconfigured",
-    warning: null,
-    notice,
-    connected: false,
-    error: "Health check failed.",
-  }
-}
-
-async function requestHealthFromServer(allowRetry: boolean): Promise<Health> {
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), HEALTH_REQUEST_TIMEOUT_MS)
-  try {
-    const response = await fetch("/api/health", {
-      credentials: "include",
-      signal: controller.signal,
-      headers: { "Content-Type": "application/json" },
-    })
-    const data = (await response.json().catch(() => ({}))) as Health & { error?: string }
-    if (!response.ok) {
-      throw new Error(data.error || "Health check failed.")
-    }
-    mode = data.mode
-    const health = { ...data, notice: null }
-    healthCache = { health, at: Date.now() }
-    persistHealthSnapshot(health)
-    void drainGroupOutbox()
-    return health
-  } catch (error) {
-    if (allowRetry) {
-      await new Promise((resolve) => setTimeout(resolve, 400))
-      return requestHealthFromServer(false)
-    }
-    throw error
-  } finally {
-    clearTimeout(timeout)
-  }
-}
-
-export async function loadHealth(options?: { force?: boolean }): Promise<Health> {
-  hydrateHealthCacheFromSession()
-  if (
-    !options?.force &&
-    healthCache &&
-    Date.now() - healthCache.at < HEALTH_CACHE_MS
-  ) {
-    mode = healthCache.health.mode
-    return healthCache.health
-  }
-  if (healthInFlight && !options?.force) {
-    return healthInFlight
-  }
-  const run = (async () => {
-    try {
-      return await requestHealthFromServer(true)
-    } catch {
-      return healthReachabilityNotice()
-    } finally {
-      healthInFlight = null
-    }
-  })()
-  healthInFlight = run
-  return run
-}
-
-export async function fetchProfile(id: string) {
-  if (mode === "unconfigured") {
-    const profile = readLocalStore().profiles.find((item) => item.id === id)
-    if (!profile) throw new Error("Profile not found.")
-    return publicProfile(profile)
-  }
-  const data = await request<{ profile: PublicProfile }>(
-    `/api/profiles?id=${encodeURIComponent(id)}`
+  const body = Object.fromEntries(
+    Object.entries(input).map(([key, value]) => [key, value ?? ""])
   )
-  return data.profile
+  const { profile } = await send<{ profile: PublicProfile }>("PATCH", "/api/profile", body)
+  saveProfile(profile)
+  return profile
 }
 
-export async function fetchPublicProfileByUsername(
-  username: string
-): Promise<PublicProfileView> {
-  if (mode === "unconfigured") {
-    const store = readLocalStore()
-    const match = findProfileForContactSearch(store, `@${username}`)
-    if (!match?.username) throw new Error("Profile not found.")
-    return publicProfileView(match)
+export async function deleteAccount(password: string) {
+  const id = loadSavedProfile()?.id
+  await send("DELETE", "/api/profile", { password })
+  if (id) browserOutbox().clearFor(id)
+  clearSavedProfile()
+  forgetTrips()
+}
+
+/**
+ * Signs out. Returns false when the person chose to stay because changes are still waiting.
+ * Waiting changes are kept, and sent the next time the same person signs in here.
+ */
+export async function logoutUser() {
+  await drainGroupOutbox()
+  const waiting = outboxStatus().pending
+  if (
+    waiting > 0 &&
+    !window.confirm(
+      `${waiting} ${waiting === 1 ? "change has" : "changes have"} not been saved to Tripzy yet. ` +
+        "If you sign out, they stay on this device and are sent when you sign in here again. Sign out?"
+    )
+  ) {
+    return false
   }
+  await send("POST", "/api/auth/logout")
+  clearSavedProfile()
+  forgetTrips()
+  return true
+}
+
+// ---- Health
+
+export type Health = {
+  mode: StorageMode
+  connected: boolean
+  warning: string | null
+  sessionReady?: boolean
+  mailReady?: boolean
+}
+
+const HEALTH_CACHE_MS = 5 * 60_000
+let healthCache: { health: Health; at: number } | null = null
+
+/** What the server says about itself, or null when it cannot be reached. */
+export async function loadHealth(): Promise<Health | null> {
+  if (healthCache && Date.now() - healthCache.at < HEALTH_CACHE_MS) return healthCache.health
+  try {
+    const health = await request<Health>("/api/health")
+    if (health.connected) healthCache = { health, at: Date.now() }
+    return health
+  } catch {
+    return null
+  }
+}
+
+// ---- People
+
+export async function fetchPublicProfileByUsername(username: string) {
   const data = await request<{ profile: PublicProfileView }>(
     `/api/profiles/view?username=${encodeURIComponent(username)}`
   )
-  if (!data.profile) throw new Error("Profile not found.")
   return data.profile
 }
 
-export async function previewProfileForContactQuery(
-  query: string
-): Promise<PublicProfileView | null> {
+export async function previewProfileForContactQuery(query: string) {
   const q = query.trim()
   if (!q) return null
-  if (mode === "unconfigured") {
-    const match = findProfileForContactSearch(readLocalStore(), q)
-    return match?.username ? publicProfileView(match) : null
-  }
   const data = await request<{ profile: PublicProfileView | null }>(
     `/api/profiles/preview?q=${encodeURIComponent(q)}`
   )
-  return data.profile ?? null
-}
-
-export async function fetchMyGroups(profileId: string) {
-  if (mode === "unconfigured") {
-    return groupsForProfile(readLocalStore(), profileId)
-  }
-  const data = await request<{ groups: Group[] }>(
-    `/api/groups?profileId=${encodeURIComponent(profileId)}`
-  )
-  return data.groups
-}
-
-export type GroupCodeLookup = {
-  group: Group
-  joinRequest: JoinRequest | null
-}
-
-export async function fetchGroupByCode(code: string): Promise<GroupCodeLookup> {
-  requireNetworkForInvite()
-  if (mode === "unconfigured") {
-    const store = readLocalStore()
-    const group = groupByCode(store, code)
-    if (!group) throw new Error("No trip uses that code.")
-    const profileId = loadSavedProfile()?.id ?? ""
-    return {
-      group,
-      joinRequest: profileId
-        ? joinRequestForProfile(store, group.id, profileId)
-        : null,
-    }
-  }
-  try {
-    const data = await request<{ group: Group; joinRequest?: JoinRequest | null }>(
-      `/api/groups?code=${encodeURIComponent(code)}`
-    )
-    return { group: data.group, joinRequest: data.joinRequest ?? null }
-  } catch (error) {
-    inviteNetworkError(error)
-  }
-}
-
-export type PendingTripInvite = {
-  id: string
-  groupId: string
-  invitedEmail: string | null
-  invitedPhone: string | null
-  status: string
-  tripName: string
-}
-
-export function pendingTripInviteBanner(
-  invite: TripInvite | null | undefined,
-  group: Group
-): PendingTripInvite | null {
-  if (!invite || invite.status !== "pending") return null
-  return {
-    id: invite.id,
-    groupId: invite.groupId,
-    invitedEmail: invite.invitedEmail,
-    invitedPhone: invite.invitedPhone,
-    status: invite.status,
-    tripName: group.name,
-  }
-}
-
-export async function fetchPendingTripInvites(): Promise<PendingTripInvite[]> {
-  if (mode === "unconfigured") return []
-  const data = await request<{ invites: PendingTripInvite[] }>("/api/trip-invites")
-  return data.invites ?? []
-}
-
-export async function respondTripInvite(action: "accept" | "decline", inviteId: string) {
-  if (mode === "unconfigured") throw new Error("Sign in and connect storage first.")
-  const data = await request<{ group?: Group }>("/api/trip-invites", {
-    method: "POST",
-    body: JSON.stringify({ action, inviteId }),
-  })
-  return data.group ?? null
+  return data.profile
 }
 
 export type Friend = {
@@ -565,94 +291,104 @@ export type Friend = {
   createdAt: string
 }
 
-/** @deprecated Use Friend */
-export type KnownContact = Friend
+type FriendsAnswer = { contacts: Friend[] }
 
-export async function fetchFriends(): Promise<Friend[]> {
-  if (mode === "unconfigured") return []
-  const data = await request<{ contacts: Friend[] }>("/api/contacts")
-  return data.contacts ?? []
-}
-
-export async function fetchKnownContacts(): Promise<Friend[]> {
-  return fetchFriends()
+export async function fetchFriends() {
+  return (await request<FriendsAnswer>("/api/contacts")).contacts
 }
 
 export async function addFriend(input: { query?: string; targetProfileId?: string }) {
-  if (mode === "unconfigured") throw new Error("Sign in and connect storage first.")
-  const data = await request<{ contacts: Friend[] }>("/api/contacts", {
-    method: "POST",
-    body: JSON.stringify(input),
-  })
-  return data.contacts ?? []
-}
-
-export async function addKnownContact(input: { query?: string; targetProfileId?: string }) {
-  return addFriend(input)
+  return (await send<FriendsAnswer>("POST", "/api/contacts", input)).contacts
 }
 
 export async function removeFriend(targetProfileId: string) {
-  if (mode === "unconfigured") throw new Error("Sign in and connect storage first.")
-  const data = await request<{ contacts: Friend[] }>("/api/contacts", {
-    method: "POST",
-    body: JSON.stringify({ action: "remove", targetProfileId }),
-  })
-  return data.contacts ?? []
+  return (await send<FriendsAnswer>("POST", "/api/contacts", { action: "remove", targetProfileId }))
+    .contacts
 }
 
-export async function removeKnownContact(targetProfileId: string) {
-  return removeFriend(targetProfileId)
+// ---- Trips
+
+/** My trips. Falls back to the copies on this device when the server is out of reach. */
+export async function fetchMyGroups(profileId: string) {
+  try {
+    const { groups } = await request<{ groups: Group[] }>(
+      `/api/groups?profileId=${encodeURIComponent(profileId)}`
+    )
+    const merged = groups.map(applyPendingOutbox)
+    memoryGroupById.clear()
+    merged.forEach((group) => memoryGroupById.set(group.id, group))
+    writeLocalStore({ ...readLocalStore(), groups: merged })
+    return { groups: merged, fromCache: false }
+  } catch (error) {
+    if (!isServerTrouble(error)) throw error
+    return { groups: readLocalStore().groups, fromCache: true }
+  }
+}
+
+export type GroupCodeLookup = {
+  group: Group
+  preview?: boolean
+  joinRequest: JoinRequest | null
+}
+
+export function fetchGroupByCode(code: string) {
+  return request<GroupCodeLookup>(`/api/groups?code=${encodeURIComponent(code)}`)
+}
+
+export type PendingTripInvite = {
+  id: string
+  groupId: string
+  invitedEmail: string | null
+  invitedPhone: string | null
+  status: string
+  tripName: string
+}
+
+export async function fetchPendingTripInvites() {
+  return (await request<{ invites: PendingTripInvite[] }>("/api/trip-invites")).invites
+}
+
+export async function respondTripInvite(action: "accept" | "decline", inviteId: string) {
+  return send<{ group: Group | null; preview?: boolean; joinRequest: JoinRequest | null }>(
+    "POST",
+    "/api/trip-invites",
+    { action, inviteId }
+  )
 }
 
 export type PendingJoinRequestRow = JoinRequest & {
   profileName?: string
   profileUsername?: string | null
 }
+export type PendingInviteRow = TripInvite & { invitedName?: string | null }
 
 export type GroupFetchDetail = {
   group: Group
+  /** True when this person has not been let in, so `group` is only a name and dates. */
+  preview: boolean
   joinRequest: JoinRequest | null
   pendingJoinRequests: PendingJoinRequestRow[]
-  pendingTripInvites: TripInvite[]
+  pendingTripInvites: PendingInviteRow[]
   linkedProfiles: LinkedTripProfile[]
   viewerTripInvite: TripInvite | null
 }
 
-async function requestGroupById(
+export async function fetchGroupDetail(
   id: string,
-  joinCode?: string | null
+  options?: { joinCode?: string | null }
 ): Promise<GroupFetchDetail> {
-  const joinQuery =
-    joinCode && joinCode.trim()
-      ? `?join=${encodeURIComponent(joinCode.trim().toUpperCase())}`
-      : ""
-  const controller = new AbortController()
-  const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS)
+  const joinCode = options?.joinCode?.trim().toUpperCase()
+  const query = joinCode ? `?join=${encodeURIComponent(joinCode)}` : ""
   try {
-    const response = await fetch(`/api/groups/${id}${joinQuery}`, {
-      credentials: "include",
-      signal: controller.signal,
-      headers: { "Content-Type": "application/json" },
-    })
-    const data = (await response.json().catch(() => ({}))) as {
-      group?: Group
-      joinRequest?: JoinRequest | null
-      pendingJoinRequests?: PendingJoinRequestRow[]
-      pendingTripInvites?: TripInvite[]
-      linkedProfiles?: LinkedTripProfile[]
-      viewerTripInvite?: TripInvite | null
-      error?: string
-    }
-    if (response.status === 503 || data.error === "unconfigured") {
-      mode = "unconfigured"
-      throw new Error("unconfigured")
-    }
-    if (!response.ok) {
-      throw new Error(data.error || "Request failed.")
-    }
-    if (!data.group) throw new Error("Trip not found.")
+    const data = await request<Partial<GroupFetchDetail> & { group: Group }>(
+      `/api/groups/${encodeURIComponent(id)}${query}`
+    )
+    const group = data.preview ? data.group : applyPendingOutbox(data.group)
+    if (data.preview) dropGroupSnapshot(id)
+    else persistGroupSnapshot(group)
     return {
-      group: data.group,
+      group,
+      preview: data.preview ?? false,
       joinRequest: data.joinRequest ?? null,
       pendingJoinRequests: data.pendingJoinRequests ?? [],
       pendingTripInvites: data.pendingTripInvites ?? [],
@@ -660,568 +396,267 @@ async function requestGroupById(
       viewerTripInvite: data.viewerTripInvite ?? null,
     }
   } catch (error) {
-    if (error instanceof Error && error.name === "AbortError") {
-      throw new Error("Request timed out. Check your connection and try again.")
-    }
+    if (error instanceof ApiError && [403, 404].includes(error.status)) dropGroupSnapshot(id)
     throw error
-  } finally {
-    clearTimeout(timeout)
   }
-}
-
-export async function fetchGroupDetail(
-  id: string,
-  options?: { skipHealth?: boolean; joinCode?: string | null }
-): Promise<GroupFetchDetail> {
-  syncModeFromPersistedHealth()
-  await ensureClientMode(options)
-  if (mode === "unconfigured") {
-    const store = readLocalStore()
-    const group = store.groups.find((item) => item.id === id)
-    if (!group) throw new Error("Trip not found.")
-    const saved = loadSavedProfile()
-    const profileId = saved?.id ?? ""
-    const fullProfile = profileId
-      ? store.profiles.find((item) => item.id === profileId)
-      : undefined
-    const viewerTripInvite = fullProfile
-      ? (pendingInvitesForProfile(store, publicProfile(fullProfile)).find(
-          (item) => item.groupId === id
-        ) ?? null)
-      : null
-    return {
-      group,
-      joinRequest: profileId ? joinRequestForProfile(store, id, profileId) : null,
-      pendingJoinRequests: [],
-      pendingTripInvites: [],
-      linkedProfiles: linkedProfilesForGroup(store, group),
-      viewerTripInvite,
-    }
-  }
-  const detail = await requestGroupById(id, options?.joinCode)
-  const merged = applyPendingOutbox(detail.group)
-  persistGroupSnapshot(merged)
-  return { ...detail, group: merged }
-}
-
-export async function fetchGroup(
-  id: string,
-  options?: { skipHealth?: boolean; joinCode?: string | null }
-) {
-  const detail = await fetchGroupDetail(id, options)
-  return detail.group
 }
 
 export type TripRosterEntry = { name: string; profileId?: string | null }
 
 export async function openTrip(input: {
   name: string
-  memberNames?: string[]
-  roster?: TripRosterEntry[]
-  createdByProfileId: string
+  roster: TripRosterEntry[]
   currency?: string
   startDate?: string | null
   endDate?: string | null
 }) {
-  requireNetworkForInvite()
-  if (mode === "unconfigured") {
-    const store = readLocalStore()
-    if (input.roster?.length) {
-      assertRosterProfileIdsAreFriends(store, input.createdByProfileId, input.roster)
-    }
-    const result = createGroup(store, input)
-    writeLocalStore(result.store)
-    return result.group
-  }
-  try {
-    const data = await request<{ group: Group }>("/api/groups", {
-      method: "POST",
-      body: JSON.stringify(input),
-    })
-    persistGroupSnapshot(data.group)
-    return data.group
-  } catch (error) {
-    inviteNetworkError(error)
-  }
+  const { group } = await send<{ group: Group }>("POST", "/api/groups", input)
+  persistGroupSnapshot(group)
+  return group
 }
 
-type GroupPatchResult = { store: Store; group: Group }
-
-function resolvePatchProfileId(body: Record<string, unknown>, fallbackId: string) {
-  const raw = String(body.profileId ?? "").trim()
-  return raw || fallbackId
+export async function deleteTrip(groupId: string) {
+  await send("DELETE", `/api/groups/${encodeURIComponent(groupId)}`)
+  dropGroupSnapshot(groupId)
 }
 
-function runGroupPatchMutator(
-  store: Store,
-  id: string,
-  body: Record<string, unknown>,
-  actorProfileId = ""
-): GroupPatchResult | null {
-  const profileId = resolvePatchProfileId(body, actorProfileId)
-  const action = body.action
-  if (action === "claim") {
-    return claimMemberWithJoinApproval(store, {
-      groupId: id,
-      memberId: String(body.memberId ?? ""),
-      profileId,
-    })
-  }
-  if (action === "request-join") {
-    return requestJoin(store, {
-      groupId: id,
-      profileId,
-      code: String(body.code ?? ""),
-    })
-  }
-  if (action === "approve-join-request") {
-    return approveJoinRequest(store, {
-      groupId: id,
-      requestId: String(body.requestId ?? ""),
-      profileId,
-    })
-  }
-  if (action === "reject-join-request") {
-    return rejectJoinRequest(store, {
-      groupId: id,
-      requestId: String(body.requestId ?? ""),
-      profileId,
-    })
-  }
-  if (action === "send-trip-invite") {
-    return sendTripInvite(store, {
-      groupId: id,
-      profileId,
-      email: body.email as string | null | undefined,
-      phone: body.phone as string | null | undefined,
-      targetProfileId: body.targetProfileId as string | null | undefined,
-    })
-  }
-  if (action === "revoke-trip-invite") {
-    return revokeTripInvite(store, {
-      groupId: id,
-      inviteId: String(body.inviteId ?? ""),
-      profileId,
-    })
-  }
-  if (action === "add-member") {
-    return addMember(store, id, String(body.name ?? ""), profileId)
-  }
-  if (action === "set-trip-admin") {
-    return setTripAdmin(store, {
-      groupId: id,
-      actorProfileId: profileId,
-      targetProfileId: String(body.targetProfileId ?? ""),
-      isAdmin: Boolean(body.isAdmin),
-    })
-  }
-  if (action === "update-group") {
-    return updateGroup(store, {
-      groupId: id,
-      profileId,
-      name: body.name !== undefined ? String(body.name) : undefined,
-      startDate:
-        body.startDate === undefined
-          ? undefined
-          : body.startDate === null
-            ? null
-            : String(body.startDate),
-      endDate:
-        body.endDate === undefined
-          ? undefined
-          : body.endDate === null
-            ? null
-            : String(body.endDate),
-    })
-  }
-  if (action === "add-expense") {
-    return addExpense(store, {
-      groupId: id,
-      date: String(body.date ?? ""),
-      amount: Number(body.amount),
-      reason: String(body.reason ?? ""),
-      paidByMemberId: String(body.paidByMemberId ?? ""),
-      participantIds: (body.participantIds as string[]) ?? [],
-      split: body.split as SplitMode | undefined,
-      shares: (body.shares as Record<string, number>) ?? {},
-      createdByProfileId: profileId,
-      expenseId: String(body.expenseId ?? ""),
-    })
-  }
-  if (action === "delete-expense") {
-    return deleteExpense(store, {
-      groupId: id,
-      expenseId: String(body.expenseId ?? ""),
-      profileId,
-    })
-  }
-  if (action === "update-expense") {
-    return updateExpense(store, {
-      groupId: id,
-      expenseId: String(body.expenseId ?? ""),
-      profileId,
-      date: String(body.date ?? ""),
-      amount: Number(body.amount),
-      reason: String(body.reason ?? ""),
-      paidByMemberId: String(body.paidByMemberId ?? ""),
-      participantIds: (body.participantIds as string[]) ?? [],
-      split: body.split as SplitMode | undefined,
-      shares: (body.shares as Record<string, number>) ?? {},
-    })
-  }
-  if (action === "void-expense") {
-    return voidExpense(store, {
-      groupId: id,
-      expenseId: String(body.expenseId ?? ""),
-      profileId,
-      restore: Boolean(body.restore),
-    })
-  }
-  if (action === "add-payment") {
-    return addPayment(store, {
-      groupId: id,
-      date: String(body.date ?? ""),
-      amount: Number(body.amount),
-      fromMemberId: String(body.fromMemberId ?? ""),
-      toMemberId: String(body.toMemberId ?? ""),
-      createdByProfileId: profileId,
-      paymentId: String(body.paymentId ?? ""),
-    })
-  }
-  if (action === "void-payment") {
-    return voidPayment(store, {
-      groupId: id,
-      paymentId: String(body.paymentId ?? ""),
-      profileId,
-      restore: Boolean(body.restore),
-    })
-  }
-  if (action === "import-trip-csv") {
-    return importTripCsv(store, {
-      groupId: id,
-      profileId,
-      csv: String(body.csv ?? ""),
-    })
-  }
-  if (action === "cover-member") {
-    const rawCover = body.coveredByMemberId
-    return setMemberCover(store, {
-      groupId: id,
-      memberId: String(body.memberId ?? ""),
-      coveredByMemberId:
-        rawCover === null || rawCover === undefined || rawCover === ""
-          ? null
-          : String(rawCover),
-      profileId,
-    })
-  }
-  if (action === "reorder-ledger-day") {
-    return reorderLedgerDay(store, {
-      groupId: id,
-      profileId,
-      date: String(body.date ?? ""),
-      orderedIds: (body.orderedIds as string[]) ?? [],
-    })
-  }
-  return null
-}
+// ---- Changing a trip
 
-/** Apply a PATCH body to the current trip in memory (no network). */
+/** What a change would do to the trip, worked out on this device. */
 export function previewGroupPatch(
   group: Group,
   body: Record<string, unknown>,
   actor?: PublicProfile | null
 ): Group {
-  const session = resolvePatchActor(actor, loadSavedProfile())
+  const session = actor ?? loadSavedProfile()
   if (!session?.id) throw new Error("Sign in again.")
-  if (actor) syncProfileToLocalStore(actor)
-  const profileId = resolvePatchProfileId(body, session.id)
-  let store = preparePatchStore(readLocalStore(), group, session)
-  store = ensureProfileForPatch(store, group, profileId)
-  const result = runGroupPatchMutator(store, group.id, body, session.id)
-  if (!result) throw new Error("Unknown action.")
-  return result.group
+  const store = ensureProfileForPatch(
+    preparePatchStore(emptyStore(), group, session),
+    group,
+    session.id
+  )
+  return groupChange(String(body.action ?? ""))(store, group.id, session.id, body).group
 }
 
-function usesDurableOutbox() {
-  return typeof window !== "undefined" && mode !== "unconfigured"
+/** Lays changes that are still waiting on top of what the server knows. */
+function applyPendingOutbox(group: Group): Group {
+  const actor = loadSavedProfile()
+  if (!actor) return group
+  return browserOutbox()
+    .pendingFor(actor.id, group.id)
+    .reduce((current, op) => {
+      try {
+        return previewGroupPatch(current, op.body, actor)
+      } catch {
+        return current // It no longer applies. The server will say why.
+      }
+    }, group)
 }
 
-type DrainResultLike = {
-  sent: number
-  remaining: number
-  paused: boolean
-  dropped: number
-  droppedError?: unknown
+export type PatchAnswer = {
+  group: Group
+  preview: boolean
+  joinRequest: JoinRequest | null
+  /** For invites: whether an email went out. */
+  mailed?: boolean
 }
 
-let drainInFlight: Promise<DrainResultLike> | null = null
+/** Sends one change now, and fails if it cannot. */
+export async function patchGroup(id: string, body: Record<string, unknown>) {
+  const answer = await send<PatchAnswer>("PATCH", `/api/groups/${encodeURIComponent(id)}`, body)
+  if (answer.preview) {
+    dropGroupSnapshot(id)
+    return answer
+  }
+  const group = applyPendingOutbox(answer.group)
+  persistGroupSnapshot(group)
+  return { ...answer, group }
+}
 
-export function outboxPendingCount(groupId?: string) {
-  return browserOutbox().pendingCount(groupId)
+/** Day-to-day ledger entries work offline. Everything about people and access needs the server. */
+const WORKS_OFFLINE = new Set([
+  "add-expense",
+  "update-expense",
+  "delete-expense",
+  "void-expense",
+  "add-payment",
+  "update-payment",
+  "void-payment",
+  "reorder-ledger-day",
+])
+
+export type OutboxStatus = {
+  pending: number
+  refused: RefusedOp[]
+  paused: PauseReason | null
+}
+
+let paused: PauseReason | null = null
+let statusCache: { key: string; status: OutboxStatus } | null = null
+const pauseListeners = new Set<() => void>()
+
+function setPause(next: PauseReason | null) {
+  if (paused === next) return
+  paused = next
+  pauseListeners.forEach((listener) => listener())
+}
+
+const EMPTY_STATUS: OutboxStatus = { pending: 0, refused: [], paused: null }
+
+/** Stable between changes, so it can back `useSyncExternalStore`. */
+export function outboxStatus(groupId?: string): OutboxStatus {
+  const actorId = typeof window === "undefined" ? undefined : loadSavedProfile()?.id
+  if (!actorId) return EMPTY_STATUS
+  const status = {
+    pending: browserOutbox().pendingFor(actorId, groupId).length,
+    refused: browserOutbox().refusedFor(actorId, groupId),
+    paused,
+  }
+  const key = JSON.stringify([groupId, status])
+  if (statusCache?.key !== key) statusCache = { key, status }
+  return statusCache.status
+}
+
+export function emptyOutboxStatus() {
+  return EMPTY_STATUS
 }
 
 export function subscribeOutbox(listener: () => void) {
-  return browserOutbox().subscribe(listener)
+  const stop = browserOutbox().subscribe(listener)
+  pauseListeners.add(listener)
+  // Another tab may be the one that queued or sent something.
+  window.addEventListener("storage", listener)
+  return () => {
+    stop()
+    pauseListeners.delete(listener)
+    window.removeEventListener("storage", listener)
+  }
 }
 
-async function patchGroupNetwork(id: string, body: Record<string, unknown>) {
-  const data = await request<{ group: Group }>(`/api/groups/${id}`, {
-    method: "PATCH",
-    body: JSON.stringify(body),
-  })
-  return data.group
+export function retryRefused(opId: string) {
+  browserOutbox().retry(opId)
+  return drainGroupOutbox()
 }
 
-export async function drainGroupOutbox(): Promise<DrainResultLike> {
+export function discardRefused(opId: string) {
+  browserOutbox().discard(opId)
+}
+
+let drainInFlight: Promise<DrainResult> | null = null
+
+/** Sends whatever is waiting. Never throws. */
+export async function drainGroupOutbox(): Promise<DrainResult> {
+  const nothing: DrainResult = { sent: 0, remaining: 0, refused: [], paused: null }
+  const actorId = loadSavedProfile()?.id
+  if (!actorId) return nothing
   if (drainInFlight) return drainInFlight
-  const run = (async () => {
-    return browserOutbox().drain({
-      isOnline: () => typeof navigator !== "undefined" && navigator.onLine,
-      isRetryable: isRetryableSyncError,
-      send: async (op: OutboxOp) => patchGroupNetwork(op.groupId, op.body),
-      onSent: (_op, result) => {
-        if (!result || typeof result !== "object" || !("id" in result)) return
-        persistGroupSnapshot(applyPendingOutbox(result as Group))
-      },
+
+  const run = () =>
+    browserOutbox().drain({
+      actorId,
+      isOnline: () => navigator.onLine !== false,
+      send: (op) => patchGroup(op.groupId, op.body),
     })
-  })()
-  drainInFlight = run
+  // One tab at a time, so changes arrive in order.
+  drainInFlight = (
+    navigator.locks ? navigator.locks.request("tripzy-outbox", run) : run()
+  ) as Promise<DrainResult>
   try {
-    return await run
+    const result = await drainInFlight
+    setPause(result.paused)
+    return result
+  } catch (error) {
+    console.error("[outbox]", error)
+    return { ...nothing, paused: "server" }
   } finally {
     drainInFlight = null
   }
 }
 
+const RETRY_EVERY_MS = 30_000
 let outboxSyncStarted = false
 
+/** Keeps trying in the background: when the connection or the app comes back, and on a timer. */
 export function startOfflineOutboxSync() {
   if (typeof window === "undefined" || outboxSyncStarted) return
   outboxSyncStarted = true
-  window.addEventListener("online", () => {
-    void drainGroupOutbox()
-  })
-  if (navigator.onLine) void drainGroupOutbox()
+  const tick = () => {
+    if (document.visibilityState === "visible" && outboxStatus().pending > 0) {
+      void drainGroupOutbox()
+    }
+  }
+  window.addEventListener("online", tick)
+  document.addEventListener("visibilitychange", tick)
+  window.setInterval(tick, RETRY_EVERY_MS)
+  tick()
 }
 
-/** Update UI immediately, persist locally, enqueue outbox, then PATCH when online. */
-export function commitGroupPatch(
+export type PatchHandlers = {
+  /** The change is on screen. For ledger entries this is before the server has it. */
+  onApplied: (next: Group, answer?: PatchAnswer) => void
+  onError: (message: string) => void
+  /** The server's version, once it differs or arrives. */
+  onReconciled?: (next: Group) => void
+}
+
+/** Makes one change: ledger entries show at once and sync behind, the rest wait for the server. */
+export async function commitGroupPatch(
   group: Group,
   body: Record<string, unknown>,
-  handlers: {
-    onApplied: (next: Group) => void
-    onError: (message: string) => void
-    onReconciled?: (next: Group) => void
-    fetchLatest?: () => Promise<Group>
-  },
+  handlers: PatchHandlers,
   actor?: PublicProfile | null
-): void {
+): Promise<void> {
+  if (!WORKS_OFFLINE.has(String(body.action))) {
+    try {
+      const answer = await patchGroup(group.id, body)
+      handlers.onApplied(answer.group, answer)
+    } catch (error) {
+      handlers.onError(
+        isNetworkError(error) ? "You need to be online for this. Nothing was changed." : errorText(error)
+      )
+    }
+    return
+  }
+
+  const session = actor ?? loadSavedProfile()
   const stamped = withClientPatchIds(body)
   let preview: Group
   try {
-    preview = previewGroupPatch(group, stamped, actor)
+    if (!session) throw new Error("Sign in again.")
+    preview = previewGroupPatch(group, stamped, session)
   } catch (error) {
-    handlers.onError(error instanceof Error ? error.message : "Update failed.")
+    handlers.onError(errorText(error))
+    return
+  }
+  const opId = uid("op")
+  try {
+    browserOutbox().enqueue({
+      opId,
+      groupId: group.id,
+      actorId: session.id,
+      body: stamped,
+      createdAt: nowIso(),
+    })
+  } catch {
+    handlers.onError("This device has no space left to save that. Free some space and try again.")
     return
   }
   persistGroupSnapshot(preview)
   handlers.onApplied(preview)
 
-  if (usesDurableOutbox()) {
-    const opId = String(stamped.clientOpId ?? "")
-    browserOutbox().enqueue({
-      opId,
-      groupId: group.id,
-      body: stamped,
-      createdAt: nowIso(),
-    })
-    void (async () => {
-      try {
-        let drained = await drainGroupOutbox()
-        if (!drained.paused && browserOutbox().list().some((item) => item.opId === opId)) {
-          drained = await drainGroupOutbox()
-        }
-        const stillQueued = browserOutbox()
-          .list()
-          .some((item) => item.opId === opId)
-        if (stillQueued) {
-          handlers.onError("Saved on this phone. Will sync when you're back online.")
-          return
-        }
-        if (drained.dropped > 0) {
-          const raw =
-            drained.droppedError instanceof Error
-              ? drained.droppedError.message
-              : "Could not save."
-          handlers.onError(raw.startsWith("Could not save") ? raw : `Could not save: ${raw}`)
-          if (handlers.fetchLatest) {
-            try {
-              handlers.onReconciled?.(await handlers.fetchLatest())
-            } catch {
-              /* keep last applied state */
-            }
-          }
-          return
-        }
-        handlers.onReconciled?.(cachedGroupById(group.id) ?? preview)
-      } catch (error) {
-        if (isRetryableSyncError(error)) {
-          handlers.onError("Saved on this phone. Will sync when you're back online.")
-          return
-        }
-        const raw = error instanceof Error ? error.message : "Could not save."
-        handlers.onError(raw.startsWith("Could not save") ? raw : `Could not save: ${raw}`)
-        if (handlers.fetchLatest) {
-          try {
-            handlers.onReconciled?.(await handlers.fetchLatest())
-          } catch {
-            /* keep last applied state */
-          }
-        }
-      }
-    })()
+  const waiting = () => browserOutbox().list().some((op) => op.opId === opId)
+  let result = await drainGroupOutbox()
+  // A drain that was already running may have finished before this change was queued.
+  if (!result.paused && waiting()) result = await drainGroupOutbox()
+  if (waiting()) return // The trip page shows what is waiting and why.
+
+  if (browserOutbox().refused().some((op) => op.opId === opId)) {
+    try {
+      handlers.onReconciled?.((await fetchGroupDetail(group.id)).group)
+    } catch {
+      /* Keep what is on screen. The refused change is listed on the trip page. */
+    }
     return
   }
-
-  void (async () => {
-    try {
-      const server = await patchGroup(group.id, stamped, preview)
-      handlers.onReconciled?.(server)
-    } catch (error) {
-      const raw = error instanceof Error ? error.message : "Could not save."
-      const message = raw.startsWith("Could not save") ? raw : `Could not save: ${raw}`
-      handlers.onError(message)
-      if (handlers.fetchLatest) {
-        try {
-          handlers.onReconciled?.(await handlers.fetchLatest())
-        } catch {
-          /* keep last applied state */
-        }
-      }
-    }
-  })()
-}
-
-async function ensureClientMode(options?: { skipHealth?: boolean }) {
-  if (typeof window === "undefined") return
-  syncModeFromPersistedHealth()
-  if (options?.skipHealth) return
-  if (healthCache && Date.now() - healthCache.at < HEALTH_CACHE_MS) return
-  if (mode !== "local" && mode !== "unconfigured") return
-  await loadHealth()
-}
-
-async function patchGroup(id: string, body: Record<string, unknown>, groupHint?: Group) {
-  await ensureClientMode()
-  if (!id.trim()) throw new Error("Trip not found.")
-  if (mode === "unconfigured") {
-    const saved = loadSavedProfile()
-    if (!saved?.id) throw new Error("Sign in again.")
-    const group =
-      groupHint ?? readLocalStore().groups.find((item) => item.id === id) ?? null
-    if (!group) throw new Error("Trip not found.")
-    const profileId = resolvePatchProfileId(body, saved.id)
-    let store = preparePatchStore(readLocalStore(), group, saved)
-    store = ensureProfileForPatch(store, group, profileId)
-    const result = runGroupPatchMutator(store, id, body, saved.id)
-    if (!result) throw new Error("Unknown action.")
-    writeLocalStore(result.store)
-    return result.group
-  }
-  const data = await request<{ group: Group }>(`/api/groups/${id}`, {
-    method: "PATCH",
-    body: JSON.stringify(body),
-  })
-  const merged = applyPendingOutbox(data.group)
-  writeLocalStore(storeWithTrip(readLocalStore(), merged))
-  return merged
-}
-
-export function claimSeat(groupId: string, memberId: string, profileId: string) {
-  return patchGroup(groupId, { action: "claim", memberId, profileId })
-}
-
-export function inviteName(groupId: string, name: string) {
-  return patchGroup(groupId, { action: "add-member", name })
-}
-
-export function updateTripDetails(
-  groupId: string,
-  input: {
-    profileId: string
-    name?: string
-    startDate?: string | null
-    endDate?: string | null
-  }
-) {
-  return patchGroup(groupId, { action: "update-group", ...input })
-}
-
-export function saveExpense(
-  groupId: string,
-  input: {
-    date: string
-    amount: number
-    reason: string
-    paidByMemberId: string
-    participantIds: string[]
-    split: SplitMode
-    shares: Record<string, number>
-    profileId: string
-  }
-) {
-  return patchGroup(groupId, { action: "add-expense", ...input })
-}
-
-export function crossExpense(
-  groupId: string,
-  expenseId: string,
-  profileId: string,
-  restore = false
-) {
-  return patchGroup(groupId, { action: "void-expense", expenseId, profileId, restore })
-}
-
-export function patchExpense(
-  groupId: string,
-  input: {
-    expenseId: string
-    date: string
-    amount: number
-    reason: string
-    paidByMemberId: string
-    participantIds: string[]
-    split: SplitMode
-    shares: Record<string, number>
-    profileId: string
-  }
-) {
-  return patchGroup(groupId, { action: "update-expense", ...input })
-}
-
-export function removeExpense(groupId: string, expenseId: string, profileId: string) {
-  return patchGroup(groupId, { action: "delete-expense", expenseId, profileId })
-}
-
-export function recordPayment(
-  groupId: string,
-  input: {
-    date: string
-    amount: number
-    fromMemberId: string
-    toMemberId: string
-    profileId: string
-  }
-) {
-  return patchGroup(groupId, { action: "add-payment", ...input })
-}
-
-export function crossPayment(
-  groupId: string,
-  paymentId: string,
-  profileId: string,
-  restore = false
-) {
-  return patchGroup(groupId, { action: "void-payment", paymentId, profileId, restore })
+  handlers.onReconciled?.(cachedGroupById(group.id) ?? preview)
 }

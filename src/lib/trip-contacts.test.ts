@@ -15,7 +15,7 @@ import {
 } from "./trip-contacts"
 import { emptyStore } from "./types"
 
-test("findProfileForContactSearch exact username email phone", () => {
+test("people are found by username or confirmed email, never by phone", () => {
   const { store, profile } = createProfile(emptyStore(), "Ada")
   const withUser = {
     ...store,
@@ -31,8 +31,13 @@ test("findProfileForContactSearch exact username email phone", () => {
     ),
   }
   assert.equal(findProfileForContactSearch(withUser, "@ada")?.id, profile.id)
-  assert.equal(findProfileForContactSearch(withUser, "ada@example.com")?.id, profile.id)
-  assert.equal(findProfileForContactSearch(withUser, "9876543210")?.id, profile.id)
+  assert.equal(findProfileForContactSearch(withUser, "ada@example.com"), null)
+  const confirmed = {
+    ...withUser,
+    profiles: withUser.profiles.map((item) => ({ ...item, emailVerifiedAt: "2026-01-01" })),
+  }
+  assert.equal(findProfileForContactSearch(confirmed, "ada@example.com")?.id, profile.id)
+  assert.equal(findProfileForContactSearch(confirmed, "9876543210"), null)
   assert.equal(findProfileForContactSearch(withUser, "missing"), null)
 })
 
@@ -93,7 +98,7 @@ test("sendTripInvite adds invite-source contact when profile matches", () => {
   const withFriend = {
     ...s2,
     profiles: s2.profiles.map((item) =>
-      item.id === friend.id ? { ...item, email: "friend@example.com" } : item
+      item.id === friend.id ? { ...item, email: "friend@example.com", emailVerifiedAt: "2026-01-01" } : item
     ),
   }
   const { store: s3 } = sendTripInvite(withFriend, {

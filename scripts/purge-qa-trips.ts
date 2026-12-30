@@ -1,55 +1,29 @@
 /**
- * Remove [QA-TEMP] trips from the Postgres ledger.
+ * Deletes the trips that `npm run qa:seed` made.
  *
- *   POSTGRES_URL=... npx tsx scripts/purge-qa-trips.ts
- *   POSTGRES_URL=... npx tsx scripts/purge-qa-trips.ts --dry-run
+ *   npm run qa:purge -- --dry-run    only lists them
+ *   npm run qa:purge
  */
-import type { Store } from "../src/lib/types"
-import { mutateLedger, postgresUrl, readLedger } from "./lib/ledger-postgres"
-import postgres from "postgres"
-
-const QA_PREFIX = "[QA-TEMP]"
-
-function purge(store: Store) {
-  const removed = store.groups.filter((g) => g.name.startsWith(QA_PREFIX))
-  const kept = store.groups.filter((g) => !g.name.startsWith(QA_PREFIX))
-  return {
-    store: { ...store, groups: kept },
-    removed,
-  }
-}
+import { closeSql, getSql } from "../src/lib/db"
+import { loadEnv, requirePostgresUrl } from "./env"
+import { QA_PREFIX } from "./qa-prefix"
 
 async function main() {
-  const dryRun = process.argv.includes("--dry-run")
-  if (!postgresUrl()) {
-    console.error("Set POSTGRES_URL or DATABASE_URL.")
-    process.exit(1)
-  }
-
-  const url = postgresUrl()
-  const sql = postgres(url, { max: 1, prepare: false })
+  loadEnv()
+  requirePostgresUrl()
+  const sql = getSql()
   try {
-    const loaded = await readLedger(sql)
-    const { removed } = purge(loaded.store)
-    if (removed.length === 0) {
-      console.log("No QA trips to remove.")
-      return
-    }
-    console.log(
-      dryRun ? "Would remove:" : "Removing:",
-      removed.map((g) => ({ id: g.id, name: g.name, code: g.code }))
-    )
-    if (dryRun) return
+    const like = `${QA_PREFIX.replace(/[\\%_]/g, "\\$&")}%`
+    const rows = await sql<{ id: string; name: string }[]>`
+      SELECT id, name FROM trips WHERE name LIKE ${like}
+    `
+    if (rows.length === 0) return console.log("No QA trips to remove.")
+    const dryRun = process.argv.includes("--dry-run")
+    console.log(dryRun ? "Would remove:" : "Removing:", rows)
+    if (!dryRun) await sql`DELETE FROM trips WHERE id = ANY(${rows.map((row) => row.id)})`
   } finally {
-    await sql.end({ timeout: 5 })
+    await closeSql()
   }
-
-  await mutateLedger((store) => {
-    const { store: next, removed } = purge(store)
-    if (removed.length === 0) return store
-    return { store: next, removed }
-  })
-  console.log("Done.")
 }
 
 main().catch((error) => {

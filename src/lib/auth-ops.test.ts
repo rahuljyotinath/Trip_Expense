@@ -3,10 +3,12 @@ import test from "node:test"
 import {
   logIn,
   logInWithProfile,
-  profileNeedsSetup,
   signUp,
   updateProfile,
+  changePassword,
+  confirmEmail,
 } from "./auth-ops"
+import { profileNeedsSetup } from "./profile-setup"
 import { emptyStore, publicProfile } from "./types"
 
 test("signUp and logIn", () => {
@@ -48,33 +50,36 @@ test("updateProfile changes display and contact fields", () => {
   assert.equal(profileNeedsSetup(updated.profile), false)
 })
 
-test("profileNeedsSetup when name matches username", () => {
+test("an account needs setup until it has an email", () => {
+  const { store, profile } = signUp(emptyStore(), { username: "sam", password: "password123" })
+  assert.equal(profileNeedsSetup(profile), true)
+  const { profile: withEmail } = updateProfile(store, {
+    profileId: profile.id,
+    email: "sam@example.com",
+  })
+  assert.equal(profileNeedsSetup(withEmail), false)
+})
+
+test("a new email has to be confirmed again", () => {
   const created = signUp(emptyStore(), { username: "sam", password: "password123" })
-  assert.equal(profileNeedsSetup(created.profile), true)
+  const id = created.profile.id
+  const saved = updateProfile(created.store, { profileId: id, email: "sam@example.com" })
+  const confirmed = confirmEmail(saved.store, id, "sam@example.com")
+  assert.ok(confirmed.store.profiles[0]?.emailVerifiedAt)
+  const same = updateProfile(confirmed.store, { profileId: id, name: "Sam", email: "sam@example.com" })
+  assert.ok(same.profile.emailVerifiedAt)
+  const changed = updateProfile(same.store, { profileId: id, email: "other@example.com" })
+  assert.equal(changed.profile.emailVerifiedAt ?? null, null)
+  assert.throws(() => confirmEmail(changed.store, id, "sam@example.com"))
 })
 
-test("profileNeedsSetup false when display name differs only by case", () => {
-  assert.equal(
-    profileNeedsSetup({
-      username: "rahul",
-      name: "Rahul",
-      email: "r@example.com",
-      phone: "+919876543210",
-    }),
-    false
-  )
-})
-
-test("profileNeedsSetup when email or phone missing", () => {
-  assert.equal(
-    profileNeedsSetup({
-      username: "sam",
-      name: "Sam Lee",
-      email: null,
-      phone: "+919876543210",
-    }),
-    true
-  )
+test("changing the password needs the old one and ends other sessions", () => {
+  const { store, profile } = signUp(emptyStore(), { username: "sam", password: "password123" })
+  const input = { profileId: profile.id, newPassword: "a-new-password" }
+  assert.throws(() => changePassword(store, { ...input, currentPassword: "wrong" }))
+  const changed = changePassword(store, { ...input, currentPassword: "password123" })
+  assert.equal(changed.profile.sessionEpoch, (profile.sessionEpoch ?? 0) + 1)
+  assert.throws(() => logIn(changed.store, { username: "sam", password: "password123" }))
 })
 
 test("logIn rejects wrong password", () => {

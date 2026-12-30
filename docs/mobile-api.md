@@ -19,7 +19,7 @@ Sign out: **`POST /api/auth/logout`**.
 
 **`GET /api/health`** — no auth.
 
-Response (partial): `{ mode, connected, warning, error, sessionReady, tripCount, profileCount, ... }`.
+Response: `{ mode, connected, warning, sessionReady, mailReady }`.
 
 ## Auth
 
@@ -29,32 +29,40 @@ Response (partial): `{ mode, connected, warning, error, sessionReady, tripCount,
 | `/api/auth/signup` | POST | `{ username, password, name? }` | `{ profile, sessionToken? }` |
 | `/api/auth/session` | GET | — | `{ profile }` |
 | `/api/auth/logout` | POST | — | `{ ok: true }` |
+| `/api/auth/forgot-password` | POST | `{ identifier }` username or email | `{ ok: true }`, whether or not it matches |
+| `/api/auth/reset-password` | POST | `{ token, password }` | `{ profile, sessionToken }` |
+| `/api/auth/change-password` | POST | `{ currentPassword, newPassword }` | `{ profile, sessionToken }` |
+| `/api/auth/verify-email` | POST | `{ token }` confirms, `{}` sends a new link | `{ ok: true }` |
 
-Errors: `{ error: string }`, status 401/503.
+Changing or resetting a password ends every other session. Keep the new `sessionToken`.
 
 ## Profile
 
 | Route | Method | Body | Success |
 |-------|--------|------|---------|
 | `/api/profile` | GET | — | `{ profile }` |
-| `/api/profile` | PATCH | `{ name?, email?, phone? }` | `{ profile }` |
+| `/api/profile` | PATCH | `{ name?, email?, phone?, upiId? }` | `{ profile }` |
+| `/api/profile` | DELETE | `{ password }` | `{ ok: true }` |
 | `/api/profiles?id=` | GET | query `id` | `{ profile }` |
 | `/api/profiles/view?username=` | GET | | `{ profile }` |
-| `/api/profiles/preview?q=` | GET | @user, email, or phone | `{ profile }` |
+| `/api/profiles/preview?q=` | GET | @user or confirmed email | `{ profile }` |
 
 ## Trips (groups)
 
 | Route | Method | Query / body | Success |
 |-------|--------|--------------|---------|
 | `/api/groups?profileId=` | GET | session must match profileId | `{ groups: Group[] }` |
-| `/api/groups?code=` | GET | join lookup | `{ group, joinRequest }` |
+| `/api/groups?code=` | GET | join lookup | `{ group, preview, joinRequest }` |
 | `/api/groups` | POST | `{ name, currency?, startDate?, endDate?, roster?, memberNames? }` — prefer **`roster`**: `[{ name, profileId? }]`; linked `profileId` must be a friend (see contacts). Legacy **`memberNames`**: string[] nicknames only. | `{ group }` |
 | `/api/groups/{id}` | GET | optional `?join=CODE` | Trip payload (group, linkedProfiles, invites, …) |
-| `/api/groups/{id}` | PATCH | `{ action, ... }` | `{ group }` |
+| `/api/groups/{id}` | PATCH | `{ action, ... }` | `{ group, preview, joinRequest }` |
+| `/api/groups/{id}` | DELETE | — (creator only) | `{ ok: true }` |
 
-PATCH **`action`** values include: `add-expense`, `add-payment`, `claim`, `request-join`, `update-expense`, `delete-expense`, `void-expense`, `void-payment`, `update-group`, `import-csv`, `send-trip-invite`, etc. See [`src/app/api/groups/[id]/route.ts`](../src/app/api/groups/[id]/route.ts).
+With **`preview: true`** the person has not been let in, and `group` has only the name, dates and code.
 
-Idempotency: include **`clientOpId`**, **`expenseId`**, **`paymentId`** on add actions (web client uses [`withClientPatchIds`](../src/lib/offline-outbox.ts)).
+Every PATCH **`action`** and its fields: [`src/lib/group-changes.ts`](../src/lib/group-changes.ts).
+
+Sending twice is safe when add actions carry an **`expenseId`** (`e_` + 16 hex digits) or **`paymentId`** (`pay_` + 16 hex digits).
 
 ## Friends (contacts)
 
@@ -74,12 +82,15 @@ Contact **`source`**: `friend` (manual), `trip` (shared trip), `invite`, `search
 ## Client offline (web today)
 
 - Profile cache + trip snapshots: browser `localStorage` keys `waybill.profile`, `waybill.store`.
-- Pending PATCH queue: `waybill.outbox`.
+- Pending PATCH queue: `waybill.outbox`. Refused changes: `waybill.outbox.refused`.
 - Native apps should mirror this pattern with AsyncStorage/SQLite ([mobile-native-phase3.md](mobile-native-phase3.md)).
 
 ## Errors
 
-- **401** — `Sign in again.`
-- **403** — forbidden trip access
-- **404** — trip/profile not found
-- **503** — `unconfigured` or database unreachable
+`{ error, code? }`, where `error` can be shown to the person.
+
+- **400** the change is not allowed as it is. Do not retry.
+- **401** (`signed_out`) sign in again, then retry.
+- **403** no access to this trip. **404** trip or profile not found.
+- **409** (`conflict`), **429** (`rate_limited`), **5xx** keep the change and retry later.
+- **503** (`unconfigured`) no database, (`mail_unconfigured`) no email service.

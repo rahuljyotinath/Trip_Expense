@@ -1,299 +1,92 @@
-import { profileFromId } from "@/lib/auth-ops"
-import { probePostgres, storageMode, updateStore } from "@/lib/db"
+import { limitRate } from "@/lib/auth-store"
+import { readProfileById, readProfileForSearch, updateStore } from "@/lib/db"
+import { HttpError, json, readBody, route } from "@/lib/http"
+import { mailReady, sendTripInviteEmail } from "@/lib/mailer"
+import { groupChange } from "@/lib/group-changes"
+import { deleteGroup } from "@/lib/operations"
+import { requireProfile } from "@/lib/session"
+import { text } from "@/lib/text"
+import { canViewGroup, groupForViewer, tripPreview } from "@/lib/trip-access"
 import { loadTripGetPayload } from "@/lib/trip-get-context"
-import { connection } from "next/server"
-import { fail, json, readBody } from "@/lib/http"
-import { sessionProfileId } from "@/lib/session"
-import {
-  addExpense,
-  addMember,
-  addPayment,
-  approveJoinRequest,
-  claimMemberWithJoinApproval,
-  declineTripInvite,
-  deleteExpense,
-  updateExpense,
-  updateGroup,
-  importTripCsv,
-  rejectJoinRequest,
-  requestJoin,
-  revokeTripInvite,
-  sendTripInvite,
-  setMemberCover,
-  setTripAdmin,
-  reorderLedgerDay,
-  voidExpense,
-  voidPayment,
-} from "@/lib/operations"
-import type { SplitMode } from "@/lib/types"
+import { tripJoinPath } from "@/lib/trip-invite-url"
 
-export async function GET(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  if (storageMode() === "unconfigured") {
-    return json({ error: "unconfigured" }, 503)
-  }
-  const sessionId = await sessionProfileId()
-  if (!sessionId) {
-    return json({ error: "Sign in again." }, 401)
-  }
+type Context = { params: Promise<{ id: string }> }
+
+export const GET = route<Context>(async (request, { params }) => {
+  const viewer = await requireProfile()
   const { id } = await params
   const joinCode = new URL(request.url).searchParams.get("join")
-  try {
-    await connection()
-    const payload = await loadTripGetPayload(id, sessionId, joinCode)
-    if ("error" in payload) {
-      if (payload.error === "not_found") {
-        const mode = storageMode()
-        const postgres =
-          mode === "postgres" ? await probePostgres() : { version: undefined }
-        console.warn(
-          `[groups GET] trip not found id=${id} mode=${mode} ledgerVersion=${postgres.version ?? "n/a"}`
-        )
-        return json({ error: "Trip not found." }, 404)
-      }
-      return json({ error: "You don't have access to this trip." }, 403)
-    }
-    return json(payload)
-  } catch (error) {
-    return fail(error)
+  if (joinCode) await limitRate(`code:${viewer.id}`, 60, 10)
+  const payload = await loadTripGetPayload(id, viewer, joinCode)
+  if ("error" in payload) {
+    if (payload.error === "not_found") throw new HttpError(404, "Trip not found.")
+    throw new HttpError(403, "You don't have access to this trip.", "forbidden")
   }
-}
+  return json(payload)
+})
 
-export async function PATCH(
-  request: Request,
-  { params }: { params: Promise<{ id: string }> }
-) {
-  if (storageMode() === "unconfigured") {
-    return json({ error: "unconfigured" }, 503)
-  }
+export const PATCH = route<Context>(async (request, { params }) => {
+  const profile = await requireProfile()
   const { id } = await params
-  try {
-    const sessionId = await sessionProfileId()
-    if (!sessionId) {
-      return json({ error: "Sign in again." }, 401)
+  const body = await readBody<Record<string, unknown>>(request)
+  const action = text(body.action)
+  const change = groupChange(action)
+
+  const profileIds = [profile.id]
+  const inviting = action === "send-trip-invite"
+  if (inviting) {
+    await limitRate(`invite:${profile.id}`, 40, 60)
+    const target = text(body.targetProfileId).trim()
+      ? await readProfileById(text(body.targetProfileId).trim())
+      : await readProfileForSearch(text(body.email))
+    if (target) {
+      body.targetProfileId = target.id
+      profileIds.push(target.id)
     }
-
-    const body = await readBody<{
-      action?: string
-      name?: string
-      startDate?: string | null
-      endDate?: string | null
-      profileId?: string
-      memberId?: string
-      date?: string
-      amount?: number
-      reason?: string
-      paidByMemberId?: string
-      participantIds?: string[]
-      split?: SplitMode
-      shares?: Record<string, number>
-      expenseId?: string
-      paymentId?: string
-      clientOpId?: string
-      fromMemberId?: string
-      toMemberId?: string
-      coveredByMemberId?: string | null
-      csv?: string
-      restore?: boolean
-      orderedIds?: string[]
-      inviteId?: string
-      requestId?: string
-      email?: string | null
-      phone?: string | null
-      code?: string
-      targetProfileId?: string | null
-      isAdmin?: boolean
-    }>(request)
-
-    const result = await updateStore(
-      (store) => {
-      const requireSessionProfile = () => {
-        const profile = profileFromId(store, sessionId)
-        if (!profile) {
-          throw new Error("Sign in again — your account is not on the ledger.")
-        }
-        return profile
-      }
-
-      if (body.action === "claim") {
-        requireSessionProfile()
-        return claimMemberWithJoinApproval(store, {
-          groupId: id,
-          memberId: body.memberId ?? "",
-          profileId: sessionId,
-        })
-      }
-      if (body.action === "request-join") {
-        requireSessionProfile()
-        return requestJoin(store, {
-          groupId: id,
-          profileId: sessionId,
-          code: body.code ?? "",
-        })
-      }
-      if (body.action === "approve-join-request") {
-        requireSessionProfile()
-        return approveJoinRequest(store, {
-          groupId: id,
-          requestId: body.requestId ?? "",
-          profileId: sessionId,
-        })
-      }
-      if (body.action === "reject-join-request") {
-        requireSessionProfile()
-        return rejectJoinRequest(store, {
-          groupId: id,
-          requestId: body.requestId ?? "",
-          profileId: sessionId,
-        })
-      }
-      if (body.action === "send-trip-invite") {
-        requireSessionProfile()
-        return sendTripInvite(store, {
-          groupId: id,
-          profileId: sessionId,
-          email: body.email,
-          phone: body.phone,
-          targetProfileId: body.targetProfileId,
-        })
-      }
-      if (body.action === "revoke-trip-invite") {
-        requireSessionProfile()
-        return revokeTripInvite(store, {
-          groupId: id,
-          inviteId: body.inviteId ?? "",
-          profileId: sessionId,
-        })
-      }
-      if (body.action === "add-member") {
-        requireSessionProfile()
-        return addMember(store, id, body.name ?? "", sessionId)
-      }
-      if (body.action === "set-trip-admin") {
-        requireSessionProfile()
-        return setTripAdmin(store, {
-          groupId: id,
-          actorProfileId: sessionId,
-          targetProfileId: body.targetProfileId ?? "",
-          isAdmin: Boolean(body.isAdmin),
-        })
-      }
-      if (body.action === "update-group") {
-        requireSessionProfile()
-        return updateGroup(store, {
-          groupId: id,
-          profileId: sessionId,
-          name: body.name,
-          startDate: body.startDate,
-          endDate: body.endDate,
-        })
-      }
-      if (body.action === "add-expense") {
-        requireSessionProfile()
-        return addExpense(store, {
-          groupId: id,
-          date: body.date ?? "",
-          amount: Number(body.amount),
-          reason: body.reason ?? "",
-          paidByMemberId: body.paidByMemberId ?? "",
-          participantIds: body.participantIds ?? [],
-          split: body.split,
-          shares: body.shares,
-          createdByProfileId: sessionId,
-          expenseId: body.expenseId,
-        })
-      }
-      if (body.action === "delete-expense") {
-        requireSessionProfile()
-        return deleteExpense(store, {
-          groupId: id,
-          expenseId: body.expenseId ?? "",
-          profileId: sessionId,
-        })
-      }
-      if (body.action === "update-expense") {
-        requireSessionProfile()
-        return updateExpense(store, {
-          groupId: id,
-          expenseId: body.expenseId ?? "",
-          profileId: sessionId,
-          date: body.date ?? "",
-          amount: Number(body.amount),
-          reason: body.reason ?? "",
-          paidByMemberId: body.paidByMemberId ?? "",
-          participantIds: body.participantIds ?? [],
-          split: body.split,
-          shares: body.shares,
-        })
-      }
-      if (body.action === "void-expense") {
-        requireSessionProfile()
-        return voidExpense(store, {
-          groupId: id,
-          expenseId: body.expenseId ?? "",
-          profileId: sessionId,
-          restore: body.restore,
-        })
-      }
-      if (body.action === "add-payment") {
-        requireSessionProfile()
-        return addPayment(store, {
-          groupId: id,
-          date: body.date ?? "",
-          amount: Number(body.amount),
-          fromMemberId: body.fromMemberId ?? "",
-          toMemberId: body.toMemberId ?? "",
-          createdByProfileId: sessionId,
-          paymentId: body.paymentId,
-        })
-      }
-      if (body.action === "void-payment") {
-        requireSessionProfile()
-        return voidPayment(store, {
-          groupId: id,
-          paymentId: body.paymentId ?? "",
-          profileId: sessionId,
-          restore: body.restore,
-        })
-      }
-      if (body.action === "import-trip-csv") {
-        requireSessionProfile()
-        return importTripCsv(store, {
-          groupId: id,
-          profileId: sessionId,
-          csv: body.csv ?? "",
-        })
-      }
-      if (body.action === "cover-member") {
-        requireSessionProfile()
-        const rawCover = body.coveredByMemberId
-        return setMemberCover(store, {
-          groupId: id,
-          memberId: body.memberId ?? "",
-          coveredByMemberId:
-            rawCover === null || rawCover === undefined || rawCover === ""
-              ? null
-              : String(rawCover),
-          profileId: sessionId,
-        })
-      }
-      if (body.action === "reorder-ledger-day") {
-        requireSessionProfile()
-        return reorderLedgerDay(store, {
-          groupId: id,
-          profileId: sessionId,
-          date: body.date ?? "",
-          orderedIds: body.orderedIds ?? [],
-        })
-      }
-      throw new Error("Unknown action.")
-    },
-      { scope: { kind: "trip", tripId: id } }
-    )
-    return json({ group: result.group })
-  } catch (error) {
-    return fail(error)
   }
-}
+  if (action === "request-join" || action === "claim") await limitRate(`code:${profile.id}`, 60, 10)
+
+  const { before, after, invite } = await updateStore({ tripIds: [id], profileIds }, (store) => {
+    const result = change(store, id, profile.id, body)
+    return {
+      store: result.store,
+      before: store,
+      after: result,
+      invite: inviting ? result.store.tripInvites?.find((item) => !store.tripInvites?.includes(item)) : null,
+    }
+  })
+
+  const { group } = after
+  let mailed = false
+  if (invite?.invitedEmail && mailReady()) {
+    try {
+      await sendTripInviteEmail(
+        invite.invitedEmail,
+        profile.name,
+        group.name,
+        tripJoinPath(group.id, group.code)
+      )
+      mailed = true
+    } catch (error) {
+      // The invite is saved and shows up when they sign in, so a mail failure is not fatal.
+      console.error("[mail] invite not sent", error)
+    }
+  }
+  const joinRequests = after.store.joinRequests ?? before.joinRequests ?? []
+  const allowed = canViewGroup(profile.id, group, { joinCode: text(body.code), joinRequests })
+  return json({
+    group: allowed ? groupForViewer(group, profile.id) : tripPreview(group),
+    preview: !allowed,
+    joinRequest: joinRequests.find((item) => item.profileId === profile.id) ?? null,
+    ...(inviting ? { mailed } : {}),
+  })
+})
+
+export const DELETE = route<Context>(async (_request, { params }) => {
+  const profile = await requireProfile()
+  const { id } = await params
+  await updateStore({ tripIds: [id], profileIds: [profile.id] }, (store) =>
+    deleteGroup(store, { groupId: id, profileId: profile.id })
+  )
+  return json({ ok: true })
+})

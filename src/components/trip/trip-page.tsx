@@ -1,61 +1,35 @@
 "use client"
 
 import Link from "next/link"
-import { useParams, useRouter } from "next/navigation"
-import { useMemo, useState } from "react"
-import { Shell } from "@/components/trip/trip-shell"
+import { useRouter, useSearchParams } from "next/navigation"
+import { useState } from "react"
+import { AlertCircle } from "lucide-react"
+import { PageLoadFallback } from "@/components/page-load-fallback"
 import { TripDesk } from "@/components/trip/trip-desk"
+import { ClaimSeatCard, TripJoinCard } from "@/components/trip/trip-join-card"
+import { TripLoadError } from "@/components/trip/trip-load-error"
+import { Shell } from "@/components/trip/trip-shell"
+import { useTripId } from "@/components/trip/use-trip-id"
 import { useTripLoad } from "@/components/trip/use-trip-load"
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert"
-import { Button } from "@/components/ui/button"
-import {
-  claimSeat,
-  logoutUser,
-  pendingTripInviteBanner,
-  respondTripInvite,
-} from "@/lib/client-api"
-import { PageLoadFallback } from "@/components/page-load-fallback"
-import { AlertCircle } from "lucide-react"
-
-function errorText(error: unknown) {
-  return error instanceof Error ? error.message : "That failed."
-}
+import { errorText } from "@/lib/api-error"
+import { logoutUser } from "@/lib/client-api"
+import { isGroupMember } from "@/lib/trip-access"
 
 export function TripPage() {
-  const params = useParams()
   const router = useRouter()
-  const rawId = params.id
-  const groupId = Array.isArray(rawId) ? rawId[0] ?? "" : String(rawId ?? "")
+  const joinCode = (useSearchParams().get("join") ?? "").trim().toUpperCase()
+  const groupId = useTripId()
   const tripPath = groupId ? `/trip/${groupId}` : "/"
 
-  const {
-    health,
-    profile,
-    group,
-    setGroup,
-    loadError,
-    loading,
-    fromCache,
-    linkedProfiles,
-    viewerTripInvite,
-    refreshGroup,
-  } = useTripLoad(groupId, tripPath)
+  const { profile, group, detail, setGroup, loadError, loading, fromCache, refreshGroup } =
+    useTripLoad(groupId, tripPath)
 
   const [deskError, setDeskError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [copied, setCopied] = useState(false)
   const [expenseOpen, setExpenseOpen] = useState(false)
   const [paymentOpen, setPaymentOpen] = useState(false)
-  const [dismissedInviteId, setDismissedInviteId] = useState<string | null>(
-    null
-  )
-
-  const emailInvite = useMemo(() => {
-    if (!group) return null
-    const banner = pendingTripInviteBanner(viewerTripInvite, group)
-    if (!banner || banner.id === dismissedInviteId) return null
-    return banner
-  }, [group, viewerTripInvite, dismissedInviteId])
 
   async function copyInvite(value: string) {
     await navigator.clipboard.writeText(value)
@@ -63,53 +37,28 @@ export function TripPage() {
     window.setTimeout(() => setCopied(false), 1400)
   }
 
-  async function onClaim(memberId: string) {
-    if (!profile || !group) return
-    setBusy(true)
-    setDeskError(null)
+  async function onLogout() {
     try {
-      const next = await claimSeat(group.id, memberId, profile.id)
-      setGroup(next)
-    } catch (err) {
-      setDeskError(errorText(err))
-    } finally {
-      setBusy(false)
+      if (await logoutUser()) router.replace("/login")
+    } catch (error) {
+      setDeskError(errorText(error))
     }
   }
 
-  async function onLogout() {
-    await logoutUser()
-    router.replace("/login")
+  if (loading) return <PageLoadFallback message="Loading trip…" compact />
+  if (!group || !detail || !profile) {
+    return <TripLoadError profile={profile} message={loadError} />
   }
 
-  if (loading && !group) {
-    return <PageLoadFallback message="Loading trip…" compact />
-  }
-
-  if (loadError || !group) {
-    return (
-      <Shell health={health} profile={profile} compact>
-        <Alert variant="destructive">
-          <AlertCircle />
-          <AlertTitle>Trip not found</AlertTitle>
-          <AlertDescription>
-            {loadError ?? "This link may be wrong or expired."}
-          </AlertDescription>
-        </Alert>
-        <Link href="/" className="mt-4 inline-block text-sm underline underline-offset-4">
-          Back to home
-        </Link>
-      </Shell>
-    )
-  }
+  const seated = isGroupMember(profile.id, group)
+  const requests = detail.pendingJoinRequests.length
 
   return (
     <Shell
-      health={health}
       profile={profile}
       compact
       onHome={() => router.push("/")}
-      onLogout={profile ? () => void onLogout() : undefined}
+      onLogout={() => void onLogout()}
     >
       <div className="flex flex-1 flex-col">
         {deskError ? (
@@ -119,58 +68,56 @@ export function TripPage() {
             <AlertDescription>{deskError}</AlertDescription>
           </Alert>
         ) : null}
-        {emailInvite ? (
-          <Alert className="mb-4 shrink-0">
-            <AlertTitle>Trip invite</AlertTitle>
-            <AlertDescription className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-              <span>
-                You were invited to <span className="font-medium">{emailInvite.tripName}</span>.
-                Accept to join the roster, then claim your nickname.
-              </span>
-              <Button
-                size="sm"
-                className="shrink-0"
-                disabled={busy}
-                onClick={() => {
-                  if (!emailInvite) return
-                  setBusy(true)
-                  setDeskError(null)
-                  void respondTripInvite("accept", emailInvite.id)
-                    .then((next) => {
-                      setDismissedInviteId(emailInvite.id)
-                      if (next) setGroup(next)
-                      return refreshGroup()
-                    })
-                    .catch((err) => setDeskError(errorText(err)))
-                    .finally(() => setBusy(false))
-                }}
-              >
-                Accept invite
-              </Button>
-            </AlertDescription>
-          </Alert>
-        ) : null}
-        <TripDesk
-          profile={profile}
-          group={group}
-          tripPath={tripPath}
-          busy={busy}
-          copied={copied}
-          expenseOpen={expenseOpen}
-          paymentOpen={paymentOpen}
-          onExpenseOpen={setExpenseOpen}
-          onPaymentOpen={setPaymentOpen}
-          onCopy={copyInvite}
-          onRefresh={async () => {
-            await refreshGroup()
-          }}
-          onGroup={setGroup}
-          onError={setDeskError}
-          onBusy={setBusy}
-          onClaim={profile ? onClaim : undefined}
-          fromCache={fromCache}
-          linkedProfiles={linkedProfiles}
-        />
+        {detail.preview ? (
+          <TripJoinCard
+            detail={detail}
+            joinCode={joinCode}
+            onChanged={refreshGroup}
+            onDeclined={() => router.replace("/")}
+          />
+        ) : (
+          <>
+            {requests > 0 ? (
+              <Alert className="mb-4 shrink-0">
+                <AlertTitle>
+                  {requests === 1 ? "Someone wants to join" : `${requests} people want to join`}
+                </AlertTitle>
+                <AlertDescription>
+                  <Link href={`${tripPath}/settings`} className="underline underline-offset-2">
+                    Approve or decline in trip settings
+                  </Link>
+                </AlertDescription>
+              </Alert>
+            ) : null}
+            {!seated ? (
+              <ClaimSeatCard
+                group={group}
+                profile={profile}
+                joinCode={joinCode}
+                onGroup={setGroup}
+              />
+            ) : null}
+            <TripDesk
+              profile={profile}
+              group={group}
+              tripPath={tripPath}
+              busy={busy}
+              copied={copied}
+              expenseOpen={expenseOpen}
+              paymentOpen={paymentOpen}
+              onExpenseOpen={setExpenseOpen}
+              onPaymentOpen={setPaymentOpen}
+              onCopy={copyInvite}
+              onRefresh={refreshGroup}
+              onGroup={setGroup}
+              onError={setDeskError}
+              onBusy={setBusy}
+              onLeft={() => router.replace("/")}
+              fromCache={fromCache}
+              linkedProfiles={detail.linkedProfiles}
+            />
+          </>
+        )}
       </div>
     </Shell>
   )

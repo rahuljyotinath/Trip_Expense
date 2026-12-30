@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted
+Accepted. Invite matching was tightened by [ADR 0005](0005-row-locks-and-verified-identity.md).
 
 ## Context
 

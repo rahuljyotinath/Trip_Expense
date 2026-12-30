@@ -1,4 +1,7 @@
 {
   "framework": "nextjs",
-  "ignoreCommand": "git rev-parse --verify HEAD^ >/dev/null 2>&1 && git diff --quiet HEAD^ HEAD -- . ':!data' ':!data/**'"
+  "ignoreCommand": "git rev-parse --verify HEAD^ >/dev/null 2>&1 && git diff --quiet HEAD^ HEAD -- . ':!data' ':!data/**'",
+  "git": {
+    "deploymentEnabled": false
+  }
 }

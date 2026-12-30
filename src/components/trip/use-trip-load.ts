@@ -1,171 +1,146 @@
 "use client"
 
-import { useEffect, useState } from "react"
+import { useCallback, useEffect, useRef, useState } from "react"
 import { useRouter, useSearchParams } from "next/navigation"
-import { profileNeedsSetup } from "@/lib/auth-ops"
+import { ApiError, errorText, isServerTrouble } from "@/lib/api-error"
 import {
   cachedGroupById,
-  drainGroupOutbox,
   fetchGroupDetail,
   fetchSessionProfile,
-  isNetworkError,
   loadSavedProfile,
   startOfflineOutboxSync,
-  syncProfileToLocalStore,
-  type Health,
+  type GroupFetchDetail,
 } from "@/lib/client-api"
-import type {
-  Group,
-  LinkedTripProfile,
-  PublicProfile,
-  TripInvite,
-} from "@/lib/types"
-import type { PendingJoinRequestRow } from "@/lib/client-api"
+import { keepCodeOffline } from "@/lib/keep-offline"
+import { profileNeedsSetup } from "@/lib/profile-setup"
 import { tripAuthReturnPath } from "@/lib/trip-invite-url"
+import type { Group, PublicProfile } from "@/lib/types"
 
-function errorText(error: unknown) {
-  return error instanceof Error ? error.message : "That failed."
+type Loaded = {
+  groupId: string
+  profile: PublicProfile | null
+  detail: GroupFetchDetail | null
+  fromCache: boolean
+  error: string | null
+}
+
+/** A trip kept on this device: enough to read and write the ledger, nothing about access. */
+function cachedDetail(group: Group): GroupFetchDetail {
+  return {
+    group,
+    preview: false,
+    joinRequest: null,
+    pendingJoinRequests: [],
+    pendingTripInvites: [],
+    linkedProfiles: [],
+    viewerTripInvite: null,
+  }
 }
 
 export function useTripLoad(groupId: string, tripPath: string) {
   const router = useRouter()
   const searchParams = useSearchParams()
   const joinCode = (searchParams.get("join") ?? "").trim().toUpperCase() || null
+  const [loaded, setLoaded] = useState<Loaded | null>(null)
+  const latest = useRef(0)
 
-  const [health, setHealth] = useState<Health | null>(null)
-  const [profile, setProfile] = useState<PublicProfile | null>(() =>
-    typeof window === "undefined" ? null : loadSavedProfile()
-  )
-  const [group, setGroup] = useState<Group | null>(() =>
-    groupId ? cachedGroupById(groupId) : null
-  )
-  const [loadError, setLoadError] = useState<string | null>(null)
-  const [loading, setLoading] = useState(() =>
-    groupId ? !cachedGroupById(groupId) : true
-  )
-  const [fromCache, setFromCache] = useState(() =>
-    groupId ? Boolean(cachedGroupById(groupId)) : false
-  )
-  const [pendingJoinRequests, setPendingJoinRequests] = useState<
-    PendingJoinRequestRow[]
-  >([])
-  const [pendingTripInvites, setPendingTripInvites] = useState<TripInvite[]>([])
-  const [linkedProfiles, setLinkedProfiles] = useState<LinkedTripProfile[]>([])
-  const [viewerTripInvite, setViewerTripInvite] = useState<TripInvite | null>(
-    null
-  )
-
-  useEffect(() => {
-    startOfflineOutboxSync()
-  }, [])
-
-  useEffect(() => {
-    if (!groupId) return
-
-    let cancelled = false
-    const cached = cachedGroupById(groupId)
-
-    if (cached) {
-      setGroup(cached)
-      setFromCache(true)
-      setLoading(false)
-      const saved = loadSavedProfile()
-      if (saved) setProfile(saved)
-    } else {
-      setLoading(true)
-      setFromCache(false)
-    }
-    setLoadError(null)
-
-    ;(async () => {
-      try {
-        const [session, detail] = await Promise.all([
-          fetchSessionProfile(),
-          fetchGroupDetail(groupId, { skipHealth: true, joinCode }),
-        ])
-        if (cancelled) return
-        if (!session?.id || !session.username) {
-          const next = tripAuthReturnPath(tripPath, joinCode)
-          router.replace(`/login?next=${encodeURIComponent(next)}`)
-          return
-        }
-        if (profileNeedsSetup(session)) {
-          router.replace(
-            `/profile/setup?next=${encodeURIComponent(tripAuthReturnPath(tripPath, joinCode))}`
-          )
-          return
-        }
-        setProfile(session)
-        syncProfileToLocalStore(session)
-        setGroup(detail.group)
-        setPendingJoinRequests(detail.pendingJoinRequests)
-        setPendingTripInvites(detail.pendingTripInvites)
-        setLinkedProfiles(detail.linkedProfiles)
-        setViewerTripInvite(detail.viewerTripInvite)
-        setFromCache(false)
-      } catch (err) {
-        if (cancelled) return
-        const fallback = isNetworkError(err) ? cachedGroupById(groupId) : null
-        if (fallback) {
-          setGroup(fallback)
-          setFromCache(true)
-          return
-        }
-        setLoadError(errorText(err))
-      } finally {
-        if (!cancelled) setLoading(false)
+  const load = useCallback(async () => {
+    const turn = ++latest.current
+    const current = () => latest.current === turn
+    const signIn = () =>
+      router.replace(
+        `/login?next=${encodeURIComponent(tripAuthReturnPath(tripPath, joinCode))}`
+      )
+    try {
+      const [profile, detail] = await Promise.all([
+        fetchSessionProfile(),
+        fetchGroupDetail(groupId, { joinCode }),
+      ])
+      if (!current()) return
+      if (!profile) return signIn()
+      if (profileNeedsSetup(profile)) {
+        router.replace(
+          `/profile/setup?next=${encodeURIComponent(tripAuthReturnPath(tripPath, joinCode))}`
+        )
+        return
       }
-    })()
-    return () => {
-      cancelled = true
+      setLoaded({ groupId, profile, detail, fromCache: false, error: null })
+    } catch (error) {
+      if (!current()) return
+      if (error instanceof ApiError && error.status === 401) return signIn()
+      const cached = isServerTrouble(error) ? cachedGroupById(groupId) : null
+      setLoaded((previous) =>
+        cached
+          ? {
+              groupId,
+              profile: loadSavedProfile(),
+              detail:
+                previous?.groupId === groupId && previous.detail
+                  ? { ...previous.detail, group: cached }
+                  : cachedDetail(cached),
+              fromCache: true,
+              error: null,
+            }
+          : { groupId, profile: loadSavedProfile(), detail: null, fromCache: false, error: errorText(error) }
+      )
     }
   }, [groupId, joinCode, router, tripPath])
 
   useEffect(() => {
-    function onOnline() {
-      void drainGroupOutbox()
-      if (!groupId) return
-      void fetchGroupDetail(groupId, { joinCode })
-        .then((detail) => {
-          setGroup(detail.group)
-          setPendingJoinRequests(detail.pendingJoinRequests)
-          setPendingTripInvites(detail.pendingTripInvites)
-          setLinkedProfiles(detail.linkedProfiles)
-          setViewerTripInvite(detail.viewerTripInvite)
-          setFromCache(false)
-        })
-        .catch(() => {
-          /* keep cached */
-        })
+    // Late enough that the spend form, which loads on its own, is included.
+    const timer = window.setTimeout(() => void keepCodeOffline(), 3000)
+    return () => window.clearTimeout(timer)
+  }, [])
+
+  useEffect(() => {
+    startOfflineOutboxSync()
+    void (async () => {
+      // Show the copy on this device first, while the server answers.
+      await Promise.resolve()
+      const cached = cachedGroupById(groupId)
+      const profile = loadSavedProfile()
+      if (cached && profile) {
+        setLoaded((previous) =>
+          previous?.groupId === groupId
+            ? previous
+            : { groupId, profile, detail: cachedDetail(cached), fromCache: true, error: null }
+        )
+      }
+      await load()
+    })()
+
+    // Pick up what the others added while this was in the background.
+    const onReturn = () => {
+      if (document.visibilityState === "visible") void load()
     }
-    window.addEventListener("online", onOnline)
-    return () => window.removeEventListener("online", onOnline)
-  }, [groupId, joinCode])
+    window.addEventListener("online", onReturn)
+    document.addEventListener("visibilitychange", onReturn)
+    return () => {
+      latest.current += 1
+      window.removeEventListener("online", onReturn)
+      document.removeEventListener("visibilitychange", onReturn)
+    }
+  }, [groupId, load])
 
-  async function refreshGroup() {
-    if (!groupId) return null
-    const detail = await fetchGroupDetail(groupId, { joinCode })
-    setGroup(detail.group)
-    setPendingJoinRequests(detail.pendingJoinRequests)
-    setPendingTripInvites(detail.pendingTripInvites)
-    setLinkedProfiles(detail.linkedProfiles)
-    setViewerTripInvite(detail.viewerTripInvite)
-    setFromCache(false)
-    return detail.group
-  }
+  const setGroup = useCallback((group: Group) => {
+    // Anything still loading was asked for before this change, so it would undo it on screen.
+    latest.current += 1
+    setLoaded((previous) =>
+      previous?.detail
+        ? { ...previous, detail: { ...previous.detail, group, preview: false } }
+        : previous
+    )
+  }, [])
 
+  const view = loaded?.groupId === groupId ? loaded : null
   return {
-    health,
-    profile,
-    group,
+    profile: view?.profile ?? null,
+    group: view?.detail?.group ?? null,
+    detail: view?.detail ?? null,
     setGroup,
-    loadError,
-    loading,
-    fromCache,
-    pendingJoinRequests,
-    pendingTripInvites,
-    linkedProfiles,
-    viewerTripInvite,
-    refreshGroup,
+    loading: !view,
+    loadError: view?.error ?? null,
+    fromCache: view?.fromCache ?? false,
+    refreshGroup: load,
   }
 }
