@@ -1,8 +1,8 @@
 import type postgres from "postgres"
 
-/** User-safe message when Vercel POSTGRES_URL password does not match Supabase. */
+/** Shown when the database turns down the password Hyperdrive holds. */
 export const POSTGRES_DEPLOY_AUTH_MESSAGE =
-  "The server cannot connect to the database (Postgres password rejected). In Vercel, update POSTGRES_URL from Supabase → Database → Connection string, then redeploy."
+  "The server cannot connect to the database (Postgres password rejected). Update the password in the Cloudflare Hyperdrive config."
 
 export function isSupabasePostgresUrl(url: string) {
   return /supabase\.co/i.test(url)
@@ -23,6 +23,13 @@ export function postgresJsOptions(url: string): postgres.Options<Record<string, 
     ...(needsSsl ? { ssl: "require" as const } : {}),
   }
 }
+
+/** Hyperdrive needs prepared statements, and a Worker may hold six connections at once. */
+export const hyperdriveOptions = {
+  max: 5,
+  fetch_types: false,
+  connect_timeout: 10,
+} satisfies postgres.Options<Record<string, postgres.PostgresType>>
 
 export function isPostgresPasswordAuthError(error: unknown) {
   const code = (error as { code?: string }).code

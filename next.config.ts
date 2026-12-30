@@ -1,9 +1,8 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
-  /* config options here */
-  cacheComponents: true,
-  partialPrefetching: true,
+  // Bundled by Wrangler instead, which picks the build of the driver made for Workers.
+  serverExternalPackages: ["postgres"],
   turbopack: {
     rules: {
       "*.css": {

@@ -9,8 +9,6 @@ const TripAnalyticsPage = dynamic(
   { loading: () => <PageLoadFallback message="Loading analytics…" compact /> }
 )
 
-export const instant = false
-
 export default function Page() {
   return <TripAnalyticsPage />
 }

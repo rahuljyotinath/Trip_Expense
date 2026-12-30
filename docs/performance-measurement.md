@@ -15,9 +15,9 @@ A trip change locks and loads **one trip**, and writes only the rows that change
 4. Cold `/trip/<id>` (no prior home): note TTFB on session + groups GET only.
 5. Add a spend → **TTFB** on `PATCH /api/groups/<id>`.
 
-## Vercel
+## Cloudflare
 
-Filter function logs by `/api/groups/` and `/api/health`; compare cold vs warm duration.
+In the Worker's logs, filter by `/api/groups/` and `/api/health`; compare cold vs warm duration.
 
 ## Home boot
 

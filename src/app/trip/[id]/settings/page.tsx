@@ -9,8 +9,6 @@ const TripSettingsPage = dynamic(
   { loading: () => <PageLoadFallback message="Loading settings…" compact /> }
 )
 
-export const instant = false
-
 export default function Page() {
   return <TripSettingsPage />
 }

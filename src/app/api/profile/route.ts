@@ -1,9 +1,9 @@
 import { updateProfile } from "@/lib/auth-ops"
-import { verifyPassword } from "@/lib/auth-crypto"
 import { limitRate } from "@/lib/auth-store"
 import { readGroupsForProfile, updateStore } from "@/lib/db"
 import { HttpError, json, readBody, route, text } from "@/lib/http"
 import { deleteAccount } from "@/lib/operations"
+import { verifyPassword } from "@/lib/passwords"
 import { clearSession, currentProfile, requireProfile } from "@/lib/session"
 import { publicProfile } from "@/lib/types"
 
@@ -34,7 +34,7 @@ export const DELETE = route(async (request) => {
   const profile = await requireProfile()
   const body = await readBody<{ password?: unknown }>(request)
   await limitRate(`password:${profile.id}`, 10, 15)
-  if (!verifyPassword(text(body.password), profile.passwordHash)) {
+  if (!(await verifyPassword(text(body.password), profile.passwordHash))) {
     throw new HttpError(400, "That password is not right.")
   }
   const trips = await readGroupsForProfile(profile.id)

@@ -33,7 +33,7 @@ export default function PrivacyPage() {
           </li>
           <li>
             <strong>Technical:</strong> session cookies or tokens for sign-in; standard server logs
-            from our host (Vercel).
+            from our host (Cloudflare).
           </li>
         </ul>
         <h2 className="font-heading text-xl">How we use it</h2>

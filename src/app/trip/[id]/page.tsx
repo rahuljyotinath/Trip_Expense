@@ -6,8 +6,6 @@ const TripPage = dynamic(
   { loading: () => <PageLoadFallback message="Loading trip…" compact /> }
 )
 
-export const instant = false
-
 export default function Page() {
   return <TripPage />
 }

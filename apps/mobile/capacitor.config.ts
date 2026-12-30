@@ -3,7 +3,7 @@ import type { CapacitorConfig } from "@capacitor/cli"
 const serverUrl =
   process.env.CAPACITOR_SERVER_URL?.trim() ||
   process.env.NEXT_PUBLIC_APP_URL?.trim() ||
-  "https://instant-breeze-lojqz55-rahuljyotinath-8458s-projects.vercel.app"
+  "https://tripzy.rahuljyotinath.workers.dev"
 
 const config: CapacitorConfig = {
   appId: "com.tripzy.app",
