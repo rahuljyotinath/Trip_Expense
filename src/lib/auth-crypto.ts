@@ -12,28 +12,10 @@ const SCRYPT_R = 8
 const SCRYPT_P = 1
 const KEY_LEN = 64
 
-function postgresUrlForSessionDerive() {
-  return (
-    process.env.POSTGRES_URL?.trim() ||
-    process.env.DATABASE_URL?.trim() ||
-    process.env.POSTGRES_PRISMA_URL?.trim() ||
-    process.env.POSTGRES_URL_NON_POOLING?.trim() ||
-    ""
-  )
-}
-
-function sessionSecretFromPostgresUrl(url: string) {
-  return createHmac("sha256", "teb-session-v1").update(url).digest("hex")
-}
-
 /** Resolves cookie signing secret; throws if production cannot sign sessions. */
 export function resolveSessionSecret(): string {
   const explicit = process.env.SESSION_SECRET?.trim()
   if (explicit) return explicit
-  if (process.env.VERCEL) {
-    const postgresUrl = postgresUrlForSessionDerive()
-    if (postgresUrl) return sessionSecretFromPostgresUrl(postgresUrl)
-  }
   if (process.env.NODE_ENV !== "production") {
     return "dev-only-session-secret"
   }
@@ -44,7 +26,8 @@ function secret() {
   return resolveSessionSecret()
 }
 
-export function hashPassword(password: string) {
+/** Use hashPassword and verifyPassword from ./passwords. These block, and go over a Worker's limit. */
+export function hashPasswordNow(password: string) {
   const salt = randomBytes(16)
   const derived = scryptSync(password, salt, KEY_LEN, {
     N: SCRYPT_N,
@@ -54,7 +37,7 @@ export function hashPassword(password: string) {
   return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString("base64url")}$${derived.toString("base64url")}`
 }
 
-export function verifyPassword(password: string, stored: string) {
+export function verifyPasswordNow(password: string, stored: string) {
   const parts = stored.split("$")
   if (parts.length !== 6 || parts[0] !== "scrypt") return false
   const n = Number(parts[1])

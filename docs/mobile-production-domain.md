@@ -2,12 +2,11 @@
 
 Tripzy mobile (PWA, Capacitor, universal links) needs a **stable HTTPS origin**.
 
-## Vercel custom domain
+## Custom domain on Cloudflare
 
-1. Vercel project → **Settings** → **Domains** → add e.g. `tripzy.app` or `app.yourdomain.com`.
-2. DNS: follow Vercel records (A/CNAME).
-3. Set **`NEXT_PUBLIC_APP_URL`** in Vercel env to `https://your-domain` (no trailing slash).
-4. Redeploy **main**.
+1. Worker `tripzy` → **Settings** → **Domains & Routes** → add e.g. `app.yourdomain.com`. The domain has to be a zone in the same Cloudflare account, which also sets the DNS record.
+2. Set the build variable **`NEXT_PUBLIC_APP_URL`** (**Settings** → **Builds**) to `https://your-domain`, no trailing slash.
+3. Redeploy **main**.
 
 ## Local / Capacitor
 

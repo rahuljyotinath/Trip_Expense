@@ -7,8 +7,6 @@ const WaybillApp = dynamic(
   { loading: () => <PageLoadFallback message="Opening Tripzy…" /> }
 )
 
-export const instant = false
-
 export default function Page() {
   return (
     <Suspense fallback={<PageLoadFallback message="Opening Tripzy…" />}>

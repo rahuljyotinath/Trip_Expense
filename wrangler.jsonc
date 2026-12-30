@@ -1,0 +1,23 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "tripzy",
+  "main": "cloudflare/worker.ts",
+  "compatibility_date": "2026-12-17",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "workers_dev": true,
+  // Runs next to the Supabase database (Seoul), because one request makes several queries.
+  "placement": { "region": "aws:ap-northeast-2" },
+  "assets": { "directory": ".open-next/assets", "binding": "ASSETS" },
+  "services": [{ "binding": "WORKER_SELF_REFERENCE", "service": "tripzy" }],
+  // The way to Supabase, signed in as tripzy_app: it reads and writes rows and cannot change tables. Query caching is off in this config, so a saved spend shows at once.
+  "hyperdrive": [
+    {
+      "binding": "HYPERDRIVE",
+      "id": "4c2373faf47040a7b8546255220ffd9c",
+      "localConnectionString": "postgres://postgres:postgres@127.0.0.1:5432/postgres"
+    }
+  ],
+  "durable_objects": { "bindings": [{ "name": "PASSWORDS", "class_name": "PasswordDesk" }] },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["PasswordDesk"] }],
+  "observability": { "enabled": true }
+}

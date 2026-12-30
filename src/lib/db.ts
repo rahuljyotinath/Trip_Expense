@@ -19,7 +19,8 @@ import {
   type MutationScope,
   type Sql,
 } from "./ledger-repository"
-import { postgresJsOptions } from "./postgres-connect"
+import { cloudflare } from "./cloudflare"
+import { hyperdriveOptions, postgresJsOptions } from "./postgres-connect"
 import { postgresConfig, storageMode } from "./storage-mode"
 import { storesEqual } from "./store-compare"
 import { normalizeInviteEmail, normalizeInvitePhone, profileMatchesInvite } from "./trip-invites"
@@ -39,8 +40,20 @@ export type { MutationScope } from "./ledger-repository"
 const LOCAL_PATH = path.join(process.cwd(), "data", "store.json")
 
 let postgresClient: Sql | null = null
+const requestClients = new WeakMap<object, Sql>()
+
+/** A Worker may not reuse a connection from another request. Hyperdrive keeps the real ones open. */
+function requestSql(ctx: object, url: string): Sql {
+  const known = requestClients.get(ctx)
+  if (known) return known
+  const client = postgres(url, hyperdriveOptions)
+  requestClients.set(ctx, client)
+  return client
+}
 
 export function getSql(): Sql {
+  const worker = cloudflare()
+  if (worker?.env.HYPERDRIVE) return requestSql(worker.ctx, worker.env.HYPERDRIVE.connectionString)
   const url = postgresConfig()
   if (!url) throw new Error("Postgres is not configured.")
   postgresClient ??= postgres(url, postgresJsOptions(url))

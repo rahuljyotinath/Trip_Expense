@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import test from "node:test"
+import { hashPasswordNow } from "./auth-crypto"
 import {
   logIn,
-  logInWithProfile,
   signUp,
   updateProfile,
   changePassword,
@@ -11,34 +11,28 @@ import {
 import { profileNeedsSetup } from "./profile-setup"
 import { emptyStore, publicProfile } from "./types"
 
-test("signUp and logIn", () => {
-  let store = emptyStore()
-  const created = signUp(store, {
+test("signUp and logIn", async () => {
+  const { profile } = signUp(emptyStore(), {
     username: "Alex",
-    password: "password123",
+    passwordHash: hashPasswordNow("password123"),
     name: "Alex M",
   })
-  store = created.store
-  assert.equal(created.profile.username, "alex")
-  assert.ok(created.profile.passwordHash.startsWith("scrypt$"))
-  assert.equal("passwordHash" in publicProfile(created.profile), false)
-
-  const session = logIn(store, {
-    username: "alex",
-    password: "password123",
-  })
-  assert.equal(session.profile.id, created.profile.id)
+  assert.equal(profile.username, "alex")
+  assert.equal("passwordHash" in publicProfile(profile), false)
+  assert.equal((await logIn(profile, "password123")).id, profile.id)
+  await assert.rejects(logIn(profile, "wrongpass"), /wrong password/)
+  await assert.rejects(logIn(null, "password123"), /wrong password/)
 })
 
 test("signUp rejects duplicate username", () => {
-  const first = signUp(emptyStore(), { username: "sam", password: "password123" })
+  const first = signUp(emptyStore(), { username: "sam", passwordHash: hashPasswordNow("password123") })
   assert.throws(() =>
-    signUp(first.store, { username: "Sam", password: "otherpass99" })
+    signUp(first.store, { username: "Sam", passwordHash: hashPasswordNow("otherpass99") })
   )
 })
 
 test("updateProfile changes display and contact fields", () => {
-  const created = signUp(emptyStore(), { username: "lee", password: "password123" })
+  const created = signUp(emptyStore(), { username: "lee", passwordHash: hashPasswordNow("password123") })
   const updated = updateProfile(created.store, {
     profileId: created.profile.id,
     name: "Lee Park",
@@ -51,7 +45,7 @@ test("updateProfile changes display and contact fields", () => {
 })
 
 test("an account needs setup until it has an email", () => {
-  const { store, profile } = signUp(emptyStore(), { username: "sam", password: "password123" })
+  const { store, profile } = signUp(emptyStore(), { username: "sam", passwordHash: hashPasswordNow("password123") })
   assert.equal(profileNeedsSetup(profile), true)
   const { profile: withEmail } = updateProfile(store, {
     profileId: profile.id,
@@ -61,7 +55,7 @@ test("an account needs setup until it has an email", () => {
 })
 
 test("a new email has to be confirmed again", () => {
-  const created = signUp(emptyStore(), { username: "sam", password: "password123" })
+  const created = signUp(emptyStore(), { username: "sam", passwordHash: hashPasswordNow("password123") })
   const id = created.profile.id
   const saved = updateProfile(created.store, { profileId: id, email: "sam@example.com" })
   const confirmed = confirmEmail(saved.store, id, "sam@example.com")
@@ -73,37 +67,14 @@ test("a new email has to be confirmed again", () => {
   assert.throws(() => confirmEmail(changed.store, id, "sam@example.com"))
 })
 
-test("changing the password needs the old one and ends other sessions", () => {
-  const { store, profile } = signUp(emptyStore(), { username: "sam", password: "password123" })
-  const input = { profileId: profile.id, newPassword: "a-new-password" }
-  assert.throws(() => changePassword(store, { ...input, currentPassword: "wrong" }))
-  const changed = changePassword(store, { ...input, currentPassword: "password123" })
+test("changing the password needs the hash that was checked, and ends other sessions", async () => {
+  const { store, profile } = signUp(emptyStore(), {
+    username: "sam",
+    passwordHash: hashPasswordNow("password123"),
+  })
+  const input = { profileId: profile.id, passwordHash: hashPasswordNow("a-new-password") }
+  assert.throws(() => changePassword(store, { ...input, checkedHash: "older" }), /just changed/)
+  const changed = changePassword(store, { ...input, checkedHash: profile.passwordHash })
   assert.equal(changed.profile.sessionEpoch, (profile.sessionEpoch ?? 0) + 1)
-  assert.throws(() => logIn(changed.store, { username: "sam", password: "password123" }))
-})
-
-test("logIn rejects wrong password", () => {
-  const created = signUp(emptyStore(), { username: "jane", password: "password123" })
-  assert.throws(() =>
-    logIn(created.store, { username: "jane", password: "wrongpass" })
-  )
-})
-
-test("logInWithProfile matches logIn for loaded row", () => {
-  const created = signUp(emptyStore(), { username: "jane", password: "password123" })
-  const session = logInWithProfile(created.profile, {
-    username: "jane",
-    password: "password123",
-  })
-  assert.equal(session.profile.id, created.profile.id)
-})
-
-test("logIn works with profiles-only store shape", () => {
-  const created = signUp(emptyStore(), { username: "pat", password: "password123" })
-  const profilesOnly = { profiles: created.store.profiles, groups: [] }
-  const session = logIn(profilesOnly, {
-    username: "pat",
-    password: "password123",
-  })
-  assert.equal(session.profile.id, created.profile.id)
+  await assert.rejects(logIn(changed.profile, "password123"))
 })

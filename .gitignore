@@ -38,8 +38,10 @@ yarn-error.log*
 /data/store.json
 /data/backups/*.json
 
-# vercel
-.vercel
+# cloudflare
+/.open-next/
+.wrangler
+.dev.vars*
 
 # typescript
 *.tsbuildinfo

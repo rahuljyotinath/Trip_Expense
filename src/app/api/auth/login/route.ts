@@ -1,4 +1,4 @@
-import { logInWithProfile, normalizeUsername } from "@/lib/auth-ops"
+import { logIn, normalizeUsername } from "@/lib/auth-ops"
 import { clearRate, clientIp, limitRate } from "@/lib/auth-store"
 import { readProfileByUsername } from "@/lib/db"
 import { json, readBody, route, text } from "@/lib/http"
@@ -14,10 +14,7 @@ export const POST = route(async (request) => {
   await limitRate(pairKey, 10, 15)
   await limitRate(`login:${ip}`, 100, 15)
   await limitRate(`login-name:${username}`, 200, 60)
-  const { profile } = logInWithProfile(await readProfileByUsername(username), {
-    username,
-    password: text(body.password),
-  })
+  const profile = await logIn(await readProfileByUsername(username), text(body.password))
   await clearRate(pairKey)
   const sessionToken = await startSession(profile)
   return json({ profile: publicProfile(profile), sessionToken })

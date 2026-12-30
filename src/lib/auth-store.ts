@@ -91,11 +91,7 @@ export async function clearRate(key: string) {
   else localLimits.delete(key)
 }
 
-/** The caller's address. Vercel sets these headers itself, so a visitor cannot forge them there. */
+/** The caller's address. Cloudflare sets this header itself, so a visitor cannot forge it. */
 export function clientIp(request: Request) {
-  return (
-    request.headers.get("x-real-ip")?.trim() ||
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    "unknown"
-  )
+  return request.headers.get("cf-connecting-ip")?.trim() || "unknown"
 }

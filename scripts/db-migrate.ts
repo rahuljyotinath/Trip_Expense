@@ -3,15 +3,14 @@
  *
  *   npm run db:migrate
  *
- * On Vercel it runs during production builds only (--on-deploy), so a preview never changes the
- * live database. Everything happens in one transaction: it all applies, or nothing does.
+ * `npm run cf:deploy` runs it before the new version goes live. Everything happens in one
+ * transaction: it all applies, or nothing does.
  */
 import { readdirSync, readFileSync } from "node:fs"
 import path from "node:path"
 import postgres from "postgres"
 import { importStore, type Sql } from "../src/lib/ledger-repository"
 import { postgresJsOptions } from "../src/lib/postgres-connect"
-import { postgresConfig } from "../src/lib/storage-mode"
 import { normalizeStore, type Store } from "../src/lib/types"
 import { loadEnv, requirePostgresUrl } from "./env"
 
@@ -61,16 +60,6 @@ export async function migrate(url: string) {
 }
 
 async function main() {
-  if (process.argv.includes("--on-deploy")) {
-    if (process.env.VERCEL_ENV !== "production") {
-      console.log("Not a production deploy, so the database is left alone.")
-      return
-    }
-    if (!postgresConfig()) {
-      console.warn("No database is configured, so there is nothing to migrate.")
-      return
-    }
-  }
   loadEnv()
   await migrate(requirePostgresUrl())
 }

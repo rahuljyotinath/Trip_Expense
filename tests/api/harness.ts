@@ -1,15 +1,17 @@
 /**
- * Runs the built app against a real Postgres. Each test file gets its own empty database, its own
+ * Runs the built Worker, in the same runtime Cloudflare uses, against a real Postgres. Each test file gets its own empty database, its own
  * servers, and a fake mail service.
  *
- *   NEXT_PUBLIC_APP_URL=https://tripzy.test npm run build
- *   TEST_POSTGRES_URL=postgres://postgres@localhost:5432/postgres npm run test:api
+ *   NEXT_PUBLIC_APP_URL=https://tripzy.test npm run cf:build
+ *   TEST_POSTGRES_URL=postgres://postgres:postgres@localhost:5432/postgres npm run test:api
  */
 import { spawn, type ChildProcess } from "node:child_process"
 import { randomBytes } from "node:crypto"
-import { existsSync } from "node:fs"
+import { existsSync, mkdtempSync, rmSync } from "node:fs"
 import { createServer } from "node:http"
 import type { AddressInfo } from "node:net"
+import { tmpdir } from "node:os"
+import path from "node:path"
 import postgres from "postgres"
 import { migrate } from "../../scripts/db-migrate"
 import type { Group } from "../../src/lib/types"
@@ -36,7 +38,7 @@ function freePort() {
 }
 
 async function until<T>(what: string, check: () => Promise<T | null | undefined | false>) {
-  for (let i = 0; i < 100; i += 1) {
+  for (let i = 0; i < 400; i += 1) {
     const value = await check()
     if (value) return value
     await new Promise((resolve) => setTimeout(resolve, 150))
@@ -47,7 +49,7 @@ async function until<T>(what: string, check: () => Promise<T | null | undefined 
 export async function startApp({ servers = 1 } = {}) {
   const adminUrl = process.env.TEST_POSTGRES_URL?.trim()
   if (!adminUrl) throw new Error("Set TEST_POSTGRES_URL to a Postgres server for tests.")
-  if (!existsSync(".next/BUILD_ID")) throw new Error("Run `npm run build` first.")
+  if (!existsSync(".open-next/worker.js")) throw new Error("Run `npm run cf:build` first.")
 
   const database = `tripzy_test_${randomBytes(6).toString("hex")}`
   const admin = postgres(adminUrl, { max: 1, onnotice: () => {} })
@@ -67,22 +69,34 @@ export async function startApp({ servers = 1 } = {}) {
   await new Promise<void>((resolve) => mailServer.listen(0, "127.0.0.1", resolve))
 
   const children: ChildProcess[] = []
+  const scratch = mkdtempSync(path.join(tmpdir(), "tripzy-worker-"))
   const origins: string[] = []
+  const settings = {
+    SESSION_SECRET: "test-secret-test-secret-test-secret-00",
+    RESEND_API_KEY: "test",
+    EMAIL_FROM: "Tripzy <test@tripzy.test>",
+    RESEND_API_URL: `http://127.0.0.1:${(mailServer.address() as AddressInfo).port}`,
+  }
   for (let i = 0; i < servers; i += 1) {
     const port = await freePort()
     children.push(
       spawn(
         process.execPath,
-        ["node_modules/next/dist/bin/next", "start", "-p", String(port), "-H", "127.0.0.1"],
+        [
+          "node_modules/wrangler/bin/wrangler.js",
+          "dev",
+          "--ip=127.0.0.1",
+          `--port=${port}`,
+          "--inspector-port=0",
+          `--persist-to=${path.join(scratch, String(i))}`,
+          ...Object.entries(settings).flatMap(([key, value]) => ["--var", `${key}:${value}`]),
+        ],
         {
           stdio: ["ignore", "ignore", process.env.TEST_VERBOSE ? "inherit" : "ignore"],
           env: {
             ...process.env,
-            POSTGRES_URL: url.href,
-            SESSION_SECRET: "test-secret-test-secret-test-secret-00",
-            RESEND_API_KEY: "test",
-            EMAIL_FROM: "Tripzy <test@tripzy.test>",
-            RESEND_API_URL: `http://127.0.0.1:${(mailServer.address() as AddressInfo).port}`,
+            CLOUDFLARE_HYPERDRIVE_LOCAL_CONNECTION_STRING_HYPERDRIVE: url.href,
+            WRANGLER_SEND_METRICS: "false",
           },
         }
       )
@@ -96,6 +110,7 @@ export async function startApp({ servers = 1 } = {}) {
     await sql.end()
     await admin.unsafe(`DROP DATABASE ${database} WITH (FORCE)`)
     await admin.end()
+    rmSync(scratch, { recursive: true, force: true })
   }
 
   await Promise.all(
@@ -117,7 +132,7 @@ export async function startApp({ servers = 1 } = {}) {
     async function call(method: string, path: string, body?: unknown): Promise<Answer> {
       const response = await fetch(origins[server]! + path, {
         method,
-        headers: { "Content-Type": "application/json", "x-real-ip": ip, cookie },
+        headers: { "Content-Type": "application/json", "cf-connecting-ip": ip, cookie },
         body: body === undefined ? undefined : JSON.stringify(body),
       })
       for (const line of response.headers.getSetCookie()) cookie = line.split(";")[0]!

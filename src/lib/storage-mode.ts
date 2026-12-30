@@ -1,17 +1,16 @@
+import { cloudflare } from "./cloudflare"
 import type { StorageMode } from "./types"
 
+/** The Postgres address for scripts and local runs. On Cloudflare the app goes through Hyperdrive. */
 export function postgresConfig() {
   const url =
     process.env.POSTGRES_URL?.trim() ||
-    process.env.DATABASE_URL?.trim() ||
-    process.env.POSTGRES_PRISMA_URL?.trim() ||
-    process.env.POSTGRES_URL_NON_POOLING?.trim() ||
-    ""
+    process.env.DATABASE_URL?.trim()
   return url || null
 }
 
 export function storageMode(): StorageMode {
-  if (postgresConfig()) return "postgres"
-  if (process.env.VERCEL) return "unconfigured"
-  return "local"
+  const worker = cloudflare()
+  if (worker) return worker.env.HYPERDRIVE ? "postgres" : "unconfigured"
+  return postgresConfig() ? "postgres" : "local"
 }

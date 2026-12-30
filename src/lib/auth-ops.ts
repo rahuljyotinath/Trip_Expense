@@ -1,5 +1,5 @@
 import { MIN_PASSWORD } from "@/lib/profile-setup"
-import { hashPassword, verifyPassword } from "@/lib/auth-crypto"
+import { hashPassword, verifyPassword } from "@/lib/passwords"
 import { validateUpiId } from "@/lib/upi"
 import { nowIso, uid } from "@/lib/ids"
 import type { Profile, Store } from "@/lib/types"
@@ -19,7 +19,7 @@ export function validateUsername(raw: string) {
   return username
 }
 
-function validatePassword(raw: string) {
+export function validatePassword(raw: string) {
   if (raw.length < MIN_PASSWORD) {
     throw new Error(`Password must be at least ${MIN_PASSWORD} characters.`)
   }
@@ -44,10 +44,9 @@ export function findProfileByUsername(store: Store, rawUsername: string) {
 
 export function signUp(
   store: Store,
-  input: { username: string; password: string; name?: string }
+  input: { username: string; passwordHash: string; name?: string }
 ) {
   const username = validateUsername(input.username)
-  validatePassword(input.password)
   if (findProfileByUsername(store, username)) {
     throw new Error("That username is taken.")
   }
@@ -55,7 +54,7 @@ export function signUp(
   const profile: Profile = {
     id: uid("p"),
     username,
-    passwordHash: hashPassword(input.password),
+    passwordHash: input.passwordHash,
     name,
     email: null,
     phone: null,
@@ -68,31 +67,14 @@ export function signUp(
   }
 }
 
-export function logIn(
-  store: Store,
-  input: { username: string; password: string }
-) {
-  const username = normalizeUsername(input.username)
-  const profile = findProfileByUsername(store, username)
-  return { store, profile: assertProfilePassword(profile, input.password) }
-}
-
-/** Login when the profile row is already loaded (indexed DB lookup). */
-export function logInWithProfile(
-  profile: Profile | null,
-  input: { username: string; password: string }
-) {
-  normalizeUsername(input.username)
-  return { profile: assertProfilePassword(profile, input.password) }
-}
-
-function assertProfilePassword(profile: Profile | null, password: string) {
+/** The profile, once its password checks out. */
+export async function logIn(profile: Profile | null, password: string) {
   if (!profile || !profile.passwordHash) {
     // Take as long as a real check, so timing does not reveal which usernames exist.
-    hashPassword(password)
+    await hashPassword(password)
     throw new Error("Unknown username or wrong password.")
   }
-  if (!verifyPassword(password, profile.passwordHash)) {
+  if (!(await verifyPassword(password, profile.passwordHash))) {
     throw new Error("Unknown username or wrong password.")
   }
   return profile
@@ -167,24 +149,24 @@ export function updateProfile(
   return { store: { ...store, profiles }, profile }
 }
 
+/** `checkedHash` is the hash the person's current password was checked against. */
 export function changePassword(
   store: Store,
-  input: { profileId: string; currentPassword: string; newPassword: string }
+  input: { profileId: string; checkedHash: string; passwordHash: string }
 ) {
   const current = store.profiles.find((item) => item.id === input.profileId)
   if (!current) throw new Error("Profile not found.")
-  if (!verifyPassword(input.currentPassword, current.passwordHash)) {
-    throw new Error("Your current password is not right.")
+  if (current.passwordHash !== input.checkedHash) {
+    throw new Error("Your password was just changed somewhere else. Try again.")
   }
-  return setPassword(store, current.id, input.newPassword)
+  return setPassword(store, current.id, input.passwordHash)
 }
 
 /** Sets a password and signs out every device that was using the old one. */
-export function setPassword(store: Store, profileId: string, password: string) {
-  validatePassword(password)
+export function setPassword(store: Store, profileId: string, passwordHash: string) {
   return replaceProfile(store, profileId, (current) => ({
     ...current,
-    passwordHash: hashPassword(password),
+    passwordHash,
     sessionEpoch: (current.sessionEpoch ?? 0) + 1,
   }))
 }

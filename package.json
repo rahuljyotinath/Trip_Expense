@@ -8,10 +8,12 @@
     "start": "next start --port 43217 --hostname 127.0.0.1",
     "lint": "eslint",
     "test": "tsx --test src/lib/*.test.ts",
-    "check": "npm run lint && npm run typecheck && npm test && npm run build && npm run test:api",
+    "check": "npm run lint && npm run typecheck && npm test && npm run cf:build && npm run test:api",
     "typecheck": "next typegen && tsc --noEmit",
     "test:api": "tsx --test tests/api/*.test.ts",
-    "vercel-build": "tsx scripts/db-migrate.ts --on-deploy && next build",
+    "cf:build": "opennextjs-cloudflare build && opennextjs-cloudflare populateCache local",
+    "cf:preview": "wrangler dev",
+    "cf:deploy": "npm run db:migrate && opennextjs-cloudflare deploy",
     "db:migrate": "tsx scripts/db-migrate.ts",
     "db:import": "tsx scripts/db-import.ts",
     "qa:seed": "tsx scripts/seed-qa-trip.ts",
@@ -22,6 +24,7 @@
   },
   "dependencies": {
     "@base-ui/react": "^1.9.0",
+    "@opennextjs/cloudflare": "^1.21.2",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.0",
     "lucide-react": "^1.61.0",
@@ -42,6 +45,7 @@
     "sharp": "^0.35.5",
     "tailwindcss": "^4",
     "tsx": "^4.23.15",
-    "typescript": "^5"
+    "typescript": "^5",
+    "wrangler": "^4.177.0"
   }
 }
